@@ -11,7 +11,7 @@ static inline int chry_has(ChryCode code, uint32_t p, uint32_t count) {
 static inline uint64_t operand(ChryCode code,uint32_t p, unsigned count) {
     if (count>8 || !chry_has(code,p,count)) return 0;
     uint64_t v=0;
-    for (unsigned i=0; i<count; ++i,++p) {
+    for (unsigned i=0; i<count && (size_t)p<sizeof(cvm_stream); ++i,++p) {
         uint8_t byte=(uint8_t)(cvm_stream[p]^code.mask[p%32u]);
 #ifdef CHRYSALIS_OBFUSCATE
         byte^=chry_native_key[(p+code.lane)%32u];
