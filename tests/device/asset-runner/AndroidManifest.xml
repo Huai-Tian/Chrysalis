@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.chrysalis.assetcheck" android:versionCode="100" android:versionName="1.0.0">
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="36"/>
+    <application android:testOnly="true" android:allowBackup="false"/>
+    <instrumentation android:name="org.chrysalis.test.AssetInstrumentation"
+        android:targetPackage="io.github.huai_tian.thereyouare"/>
+</manifest>

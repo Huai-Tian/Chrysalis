@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.16)
+project(chrysalis_native LANGUAGES C)
+add_library(chrysalis_native SHARED chrysalis_native.c)
+set_target_properties(chrysalis_native PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF C_VISIBILITY_PRESET hidden)
+target_link_options(chrysalis_native PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(chrysalis_native PRIVATE m ${CMAKE_DL_LIBS})
+if(ANDROID)
+  target_compile_options(chrysalis_native PRIVATE $<$<CONFIG:Release>:-O2>)
+  target_link_libraries(chrysalis_native PRIVATE log)
+endif()

@@ -1,0 +1,12 @@
+/target/
+*.apk
+*.aab
+*.apks
+*.p12
+*.jks
+*.pk8
+*.pem
+*.key
+*.so
+/out/
+res_mapping.txt

@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(chry_reader LANGUAGES C)
+add_library(chry_reader STATIC chry.c)
+target_compile_features(chry_reader PUBLIC c_std_11)
+target_include_directories(chry_reader PUBLIC .)
+set_target_properties(chry_reader PROPERTIES POSITION_INDEPENDENT_CODE ON)

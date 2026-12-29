@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Chrysalis self-test</string>
+    <string name="screen_title">Chrysalis v1.0.0</string>
+    <string name="checks_passed">All checks passed</string>
+    <string name="check_details"><b>15 native methods</b> and one DEX method\nEncrypted assets and XML resources</string>
+    <string name="lookup_token">dynamic lookup</string>
+    <string name="external_badge">external contract</string>
+    <color name="accent">#006653</color>
+    <color name="surface">#EDF6F2</color>
+</resources>

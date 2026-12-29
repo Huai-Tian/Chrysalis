@@ -1,0 +1,36 @@
+// Apply in the Android application module. The input is a single unsigned release APK.
+def tool = providers.environmentVariable("CHRYSALIS_BIN").orElse("chrysalis")
+def ndk = providers.environmentVariable("ANDROID_NDK_HOME")
+def key = providers.environmentVariable("CHRYSALIS_SIGN_KEY")
+def cert = providers.environmentVariable("CHRYSALIS_SIGN_CERT")
+def abis = providers.gradleProperty("chrysalisAbis").orElse("arm64-v8a,armeabi-v7a")
+def assets = providers.gradleProperty("chrysalisAssets")
+def inputApk = layout.buildDirectory.file("outputs/apk/release/${project.name}-release-unsigned.apk")
+def outputDir = layout.buildDirectory.dir("outputs/chrysalis/release")
+
+tasks.register("chrysalisRelease", Exec) {
+    group = "build"
+    description = "Compile annotated methods and sign the protected release APK"
+    dependsOn("assembleRelease")
+    def report = new ByteArrayOutputStream()
+    standardOutput = report
+    doFirst {
+        if (!ndk.present || !key.present || !cert.present) {
+            throw new GradleException("Set ANDROID_NDK_HOME, CHRYSALIS_SIGN_KEY and CHRYSALIS_SIGN_CERT")
+        }
+        def input = inputApk.get().asFile
+        if (!input.isFile()) throw new GradleException("Check the unsigned APK path: $input")
+        def dir = outputDir.get().asFile
+        dir.mkdirs()
+        commandLine(tool.get(), "pack", input.absolutePath, "-o", new File(dir, "protected.apk"),
+            "--profile", "hybrid", "--ndk", ndk.get(), "--abi", abis.get(),
+            "--encrypt-strings", "--verify-integrity", "--auto-load-lib",
+            "--sign-key", key.get(), "--sign-cert", cert.get())
+        if (assets.present) args("--encrypt-assets", assets.get())
+    }
+    doLast {
+        def coverage = new File(outputDir.get().asFile, "coverage.json")
+        coverage.bytes = report.toByteArray()
+        logger.lifecycle("Chrysalis APK and coverage report in {}", coverage.parentFile)
+    }
+}

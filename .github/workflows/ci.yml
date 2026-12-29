@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CHRYSALIS_REQUIRE_C11: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Rust and Android tools
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          sdkmanager --install 'build-tools;36.0.0' 'platforms;android-34' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          bt="$ANDROID_HOME/build-tools/36.0.0/lib"
+          ndk="$ANDROID_HOME/ndk/28.2.13676358"
+          test -f "$bt/d8.jar" && test -f "$bt/apksigner.jar"
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          test -x "$bt/../aapt2" && test -f "$ANDROID_HOME/platforms/android-34/android.jar"
+          bundletool="$RUNNER_TEMP/bundletool-all-1.18.3.jar"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \
+            --output "$bundletool"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $bundletool" | sha256sum --check
+          {
+            echo "D8_JAR=$bt/d8.jar"
+            echo "APKSIG_JAR=$bt/apksigner.jar"
+            echo "CHRYSALIS_TEST_NDK=$ndk"
+            echo "BUNDLETOOL_JAR=$bundletool"
+            echo "AAPT2=$bt/../aapt2"
+            echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar"
+          } >> "$GITHUB_ENV"
+      - name: Check production sources
+        run: |
+          if grep -REn '\.(unwrap|expect)[[:space:]]*\(|todo![[:space:]]*\(' src --include='*.rs'; then
+            exit 1
+          fi
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test C11, D8, JVM, AAPT2 resources, APK signatures, four ABIs and bundletool delivery
+        run: cargo test --locked -- --nocapture
+      - run: cargo build --release --locked
+
+  msvc:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CHRYSALIS_REQUIRE_C11: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Run both seeds and all native profiles under MSVC C11
+        run: cargo test --locked --test native_obfuscation --test e2e_dex_vmp --test e2e_method_extract -- --nocapture
