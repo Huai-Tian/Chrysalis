@@ -228,7 +228,7 @@ fn type_list(
     check(p.is_multiple_of(4) && n <= 65535, "invalid DEX type list")?;
     let bytes = part(b, p + 4, 2 * n)?;
     let mut values = Vec::new();
-    for item in bytes.chunks_exact(2) {
+    for item in bytes.as_chunks::<2>().0 {
         let t = get(types, word(item, 0)? as usize)?;
         values.push(budget.copy(t)?);
     }
@@ -259,8 +259,11 @@ fn read_code(
     budget.charge(n, 2)?;
     budget.charge(tries as usize, size_of::<TryBlock>())?;
     let words = part(b, start + 16, 2 * n)?
-        .chunks_exact(2)
-        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
     let mut p = start + 16 + 2 * n;
     let mut blocks = Vec::new();

@@ -210,7 +210,7 @@ impl Layout {
 
     fn positions(&self) -> Result<Vec<u8>> {
         let mut out = vec![0; self.size - 128];
-        for (row, lib) in out.chunks_exact_mut(12).zip(&self.libs) {
+        for (row, lib) in out.as_chunks_mut::<12>().0.iter_mut().zip(&self.libs) {
             patch(row, 0, size(lib.local)?);
             patch(row, 4, size(lib.record)?);
             patch(row, 8, size(lib.central - self.cd + self.start)?);

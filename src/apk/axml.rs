@@ -386,7 +386,12 @@ fn edit_inner(
             && c.len() == 36 + 20 * word(&c, 28)? as usize,
         "unsupported special application attributes",
     )?;
-    let mut attrs: Vec<_> = c[36..].chunks_exact(20).map(<[u8]>::to_vec).collect();
+    let mut attrs: Vec<_> = c[36..]
+        .as_chunks::<20>()
+        .0
+        .iter()
+        .map(|a| a.to_vec())
+        .collect();
     let ns = d.intern(ANDROID, 0);
     let name = d.intern("name", NAME);
     let value = d.intern("value", VALUE);

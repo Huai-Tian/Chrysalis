@@ -162,8 +162,11 @@ impl Package {
         let id = int(b, 8)?;
         let name = String::from_utf16(
             &b[12..268]
-                .chunks_exact(2)
-                .map(|x| u16::from_le_bytes([x[0], x[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .take_while(|n| *n != 0)
                 .collect::<Vec<_>>(),
         )

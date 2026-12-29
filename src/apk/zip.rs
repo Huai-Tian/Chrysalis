@@ -143,9 +143,11 @@ fn members(b: &[u8], cd: usize, end: usize, limit: usize) -> Result<Vec<Member<'
             // A CRC can itself equal the marker, so compare complete records.
             check(
                 sizes
-                    .chunks_exact(4)
-                    .zip(expected.chunks_exact(4))
-                    .all(|(field, reference)| field == [0; 4] || field == reference),
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(expected.as_chunks::<4>().0)
+                    .all(|(field, reference)| *field == [0; 4] || field == reference),
                 "inconsistent streaming ZIP sizes",
             )?;
             let tail = &body[stop..];

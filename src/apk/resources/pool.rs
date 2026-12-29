@@ -87,8 +87,11 @@ impl Pool {
                 check(word(strings, p)? == 0, "unterminated resource UTF-16")?;
                 p += 2;
                 String::from_utf16(
-                    &raw.chunks_exact(2)
-                        .map(|x| u16::from_le_bytes([x[0], x[1]]))
+                    &raw.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes)
                         .collect::<Vec<_>>(),
                 )
                 .map_err(|_| Error::Invalid("invalid resource UTF-16"))?
@@ -189,7 +192,7 @@ impl Pool {
             out[2..2 + s.len()].copy_from_slice(s.as_bytes());
         } else {
             out[0] = s.len() as u8;
-            for (dest, byte) in out[2..].chunks_exact_mut(2).zip(s.bytes()) {
+            for (dest, byte) in out[2..].as_chunks_mut::<2>().0.iter_mut().zip(s.bytes()) {
                 dest[0] = byte;
             }
         }

@@ -117,7 +117,7 @@ impl<'a> Reader<'a> {
         check(n <= self.types.len(), "oversize annotation set")?;
         let mut markers = vec![];
         let mut last = None;
-        for row in part(b, pos + 4, n * 4)?.chunks_exact(4) {
+        for row in part(b, pos + 4, n * 4)?.as_chunks::<4>().0 {
             self.step()?;
             let item = off(row, 0)?;
             let data = self.sections.at(self.bytes, 0x2004, item)?;
@@ -144,7 +144,7 @@ impl<'a> Reader<'a> {
             pos.is_multiple_of(4) && count <= 255,
             "invalid parameter annotations",
         )?;
-        for row in part(b, pos + 4, 4 * count)?.chunks_exact(4) {
+        for row in part(b, pos + 4, 4 * count)?.as_chunks::<4>().0 {
             self.step()?;
             let set = off(row, 0)?;
             if set != 0 {
@@ -193,7 +193,7 @@ impl<'a> Reader<'a> {
             .collect();
         for (kind, count) in counts.into_iter().enumerate() {
             let mut last = None;
-            for row in part(b, p, 8 * count)?.chunks_exact(8) {
+            for row in part(b, p, 8 * count)?.as_chunks::<8>().0 {
                 let id = off(row, 0)?;
                 check(
                     last.is_none_or(|prev| prev < id),

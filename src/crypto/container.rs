@@ -91,7 +91,7 @@ pub fn open(b: &[u8], key: &[u8; 32]) -> Result<Vec<Body>> {
     let mut bodies = vec![];
     let mut cursor = 0;
     let mut seen = std::collections::BTreeSet::new();
-    for row in aad[HEADER..].chunks_exact(ROW) {
+    for row in aad[HEADER..].as_chunks::<ROW>().0 {
         let dex = int(row, 0)?;
         let method = int(row, 4)?;
         let bytes = part(&plain, off(row, 8)?, off(row, 12)?)?;
