@@ -46,7 +46,13 @@ impl Isa {
             binary: Alphabet::draw(rng),
         }
     }
-    fn interpreter(&self, rng: &mut StdRng, handlers: &str, obfuscate: bool) -> String {
+    fn interpreter(
+        &self,
+        rng: &mut StdRng,
+        handlers: &str,
+        obfuscate: bool,
+        split: bool,
+    ) -> String {
         let branch = self.branch.emit(
             rng,
             "condition",
@@ -94,6 +100,7 @@ impl Isa {
         } else {
             ""
         };
+        let bridge = if split { "call_site" } else { "bridge" };
         let arms=vec![
             ";".into(),
             "CHRY_REG(a); CHRY_REG(x); r[a]=r[x];".into(),
@@ -107,7 +114,7 @@ impl Isa {
             format!("unsigned unary_op=fetch(code,&pc,1); CHRY_REG(a); CHRY_REG(x);\n    {unary}"),
             "binary_op=fetch(code,&pc,1); CHRY_REG(a); CHRY_REG(x); CHRY_REG(y); rhs=r[y]; goto arithmetic;".into(),
             format!("binary_op=fetch(code,&pc,1); CHRY_REG(a); CHRY_REG(x); uint32_t lit=fetch(code,&pc,2); {decode} rhs=bits(lit>=32768u ? lit|UINT32_C(0xffff0000) : lit); goto arithmetic;"),
-            "uint32_t site=fetch(code,&pc,4); if (site<first_site || site-first_site>=sites) goto invalid; bridge(e,r,&result,site); if ((*e)->ExceptionCheck(e)) goto failed;".into(),
+            format!("uint32_t site=fetch(code,&pc,4); if (site<first_site || site-first_site>=sites) goto invalid; {bridge}(e,r,&result,site); if ((*e)->ExceptionCheck(e)) goto failed;"),
             "CHRY_REG(a); r[a]=caught; caught=bits(0);".into(),
             "CHRY_REG(x); pc=select_pc(code,pc,r[x].i,1);".into(),
             "CHRY_REG(x); pc=select_pc(code,pc,r[x].i,0);".into(),
@@ -148,11 +155,11 @@ impl Isa {
             })
             .collect();
         let body = self.main.emit(rng, "raw_op", checked);
+        let signature = exec_signature(split);
         format!(
             r#"
 #define CHRY_REG(v) do {{ (v)=fetch(code,&pc,1); if ((v)>=regs) goto invalid; }} while (0)
-static R cvm_exec(JNIEnv *e, R *r, unsigned method_vm_id, ChryLocks *locks,
-                   const volatile uint8_t *mask, unsigned regs, uint32_t first_site, uint32_t sites) {{
+{signature} {{
     const size_t methods=sizeof(cvm_entry)/sizeof(cvm_entry[0]);
     if (!e || !*e) return bits(0);
     if (!r || !mask || method_vm_id>=methods || regs>256) goto invalid;
@@ -186,7 +193,22 @@ invalid:
     }
 }
 
+// The bytecode, method table and interpreter have one owner. A split wrapper
+// passes its own bounded JNI dispatcher, with global site IDs unchanged.
+fn exec_signature(split: bool) -> String {
+    let storage = if split { "" } else { "static " };
+    let callback = if split {
+        ", void (*call_site)(JNIEnv *,R *,R *,unsigned)"
+    } else {
+        ""
+    };
+    format!(
+        "{storage}R cvm_exec(JNIEnv *e, R *r, unsigned method_vm_id, ChryLocks *locks,\n                   const volatile uint8_t *mask, unsigned regs, uint32_t first_site, uint32_t sites{callback})"
+    )
+}
+
 pub(super) struct Cvm {
+    split: bool,
     mask: [u8; 32],
     pub method_masks: Vec<[u8; 32]>,
     stream: Vec<u8>,
@@ -198,7 +220,7 @@ fn address(stream: &mut Vec<u8>, fixups: &mut Vec<(usize, usize)>, target: usize
     put(stream, 0);
 }
 impl Cvm {
-    pub fn build(program: &Program, seed: Option<u64>) -> crate::Result<Self> {
+    pub fn build(program: &Program, seed: Option<u64>, split: bool) -> crate::Result<Self> {
         let mut rng = seed.map_or_else(StdRng::from_entropy, StdRng::seed_from_u64);
         let isa = Isa::new(&mut rng);
         let op = |i| isa.main.id(i);
@@ -329,16 +351,26 @@ impl Cvm {
             }
         }
         Ok(Self {
+            split,
             mask,
             method_masks,
             stream,
             entries,
-            interpreter: isa.interpreter(&mut rng, &handlers, program.key.is_some()),
+            interpreter: isa.interpreter(&mut rng, &handlers, program.key.is_some(), split),
         })
     }
+    pub fn declarations(&self) -> String {
+        let mask = if self.method_masks.is_empty() {
+            "extern const uint8_t cvm_mask[32];\n"
+        } else {
+            ""
+        };
+        format!("{mask}{};\n", exec_signature(true))
+    }
     pub fn source(&self) -> String {
-        fn array<T: std::fmt::Display>(name: &str, ty: &str, v: &[T]) -> String {
-            let mut s = format!("static const {ty} {name}[]={{\n");
+        fn array<T: std::fmt::Display>(name: &str, ty: &str, v: &[T], shared: bool) -> String {
+            let storage = if shared { "" } else { "static " };
+            let mut s = format!("{storage}const {ty} {name}[]={{\n");
             for chunk in v.chunks(24) {
                 s += "  ";
                 for n in chunk {
@@ -352,12 +384,12 @@ impl Cvm {
             return String::new();
         }
         let mask = if self.method_masks.is_empty() {
-            array("cvm_mask", "uint8_t", &self.mask)
+            array("cvm_mask", "uint8_t", &self.mask, self.split)
         } else {
             String::new()
         };
-        mask + &array("cvm_stream", "uint8_t", &self.stream)
-            + &array("cvm_entry", "uint32_t", &self.entries)
+        mask + &array("cvm_stream", "uint8_t", &self.stream, false)
+            + &array("cvm_entry", "uint32_t", &self.entries, false)
             + include_str!("../../runtime/common/cvm.c")
             + &self.interpreter
     }

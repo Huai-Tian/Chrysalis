@@ -55,7 +55,8 @@ keeps the input unchanged and signs the final APK itself.
 
 The task writes `protected.apk` and `coverage.json` in
 `app/build/outputs/chrysalis/release/`. Inspect `by_backend`, `native_abis`,
-`encrypted_assets` and any `native_warnings` before distributing. Match the
-ABI list to every device you ship to. Use the APK as produced because later
+`native_units`, `dex_signature_check`, `encrypted_assets` and any `native_warnings`.
+Set `-PchrysalisAbis` to cover every native ABI already in the unsigned APK.
+The task uses automatic method splitting. Use the APK as produced because later
 signing or ZIP edits can invalidate the native binding. This example targets
 standalone APKs. It does not implement an App Bundle or split APK pipeline.

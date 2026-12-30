@@ -136,6 +136,9 @@ fn invalid_options_do_not_overwrite_output() {
     fs::write(dir.join("not-a-directory"), "file").unwrap();
     for args in [
         vec!["--emit-c", "not-a-directory"],
+        vec!["--emit-c", "source", "--split-units", "0"],
+        vec!["--emit-c", "source", "--split-units", "1025"],
+        vec!["--emit-c", "source", "--allow-missing-abi"],
         vec!["--ndk", "missing"],
         vec!["--abi", "arm64-v8a"],
         vec!["--ndk", "missing", "--abi", "arm64-v8a"],
@@ -180,6 +183,8 @@ fn ndk_single_command_and_inactive_abi_tampering() {
             &ndk,
             "--abi",
             "x86_64,arm64-v8a,armeabi-v7a,x86",
+            "--split-units",
+            "4",
             "--obfuscate-native",
             "--obfuscate-resources",
             "--sign-scheme",
@@ -192,6 +197,7 @@ fn ndk_single_command_and_inactive_abi_tampering() {
         ],
     ));
     assert_eq!(report["verify_integrity"], true);
+    assert_eq!(report["native_units"], 4);
     assert_eq!(
         report["native_abis"],
         serde_json::json!(["arm64-v8a", "armeabi-v7a", "x86", "x86_64"])
@@ -228,11 +234,24 @@ fn app_libraries_keep_their_bytes_and_expose_abi_and_load_warnings() {
     files.insert(name.into(), zip::Entry::new(external.clone()));
     let input = zip::write(&files).unwrap();
     let arm = common::integrity::envelope(&[]);
-    let packed = engine::pack(
+    let rejected = engine::pack(
         &input,
         profiles::create(Profile::Dex2c, None, None).unwrap(),
         None,
         Some(&arm),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(rejected.contains("x86_64") && rejected.contains("--allow-missing-abi"));
+    let packed = engine::pack_with_options(
+        &input,
+        profiles::create(Profile::Dex2c, None, None).unwrap(),
+        engine::PackOptions {
+            so: vec![&arm],
+            allow_missing_abi: true,
+            ..Default::default()
+        },
     )
     .unwrap();
     let report = engine::verify(&packed.apk, None).unwrap();
@@ -253,4 +272,44 @@ fn app_libraries_keep_their_bytes_and_expose_abi_and_load_warnings() {
     let result = zip::read(&packed.apk).unwrap();
     assert_eq!(result[name].data, external);
     assert_eq!(result[name].offset % 16384, 0);
+}
+
+#[test]
+fn abi_preflight_covers_ndk_and_prebuilt_but_allows_source_only_or_empty_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut files = zip::read(&common::apk()).unwrap();
+    let arm = common::integrity::envelope(&[]);
+    let mut x86 = arm.clone();
+    x86[18] = 62;
+    files.insert("lib/x86_64/libapp.so".into(), zip::Entry::new(x86.clone()));
+    files.insert(
+        "assets/lib/other/ignored.so".into(),
+        zip::Entry::new(vec![]),
+    );
+    fs::write(dir.join("in.apk"), zip::write(&files).unwrap()).unwrap();
+    fs::write(dir.join("arm.so"), arm).unwrap();
+    fs::write(dir.join("x86_64.so"), x86).unwrap();
+    for args in [
+        vec!["--ndk", "absent", "--abi", "arm64-v8a"],
+        vec!["--so", "arm.so"],
+    ] {
+        let result = run(dir, &args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && !dir.join("out.apk").exists());
+        assert!(
+            stderr.contains("x86_64") && stderr.contains("--allow-missing-abi"),
+            "{stderr}"
+        );
+    }
+    let override_report = success(run(dir, &["--so", "arm.so", "--allow-missing-abi"]));
+    assert_eq!(
+        override_report["native_warnings"].as_array().unwrap().len(),
+        1
+    );
+    let covered = success(run(dir, &["--so", "arm.so", "--so", "x86_64.so"]));
+    assert!(covered.get("native_warnings").is_none());
+    let empty = success(run(dir, &["--so", "arm.so", "--filter", "Lnone/"]));
+    assert_eq!(empty["selected"], 0);
+    success(run(dir, &["--emit-c", "src"]));
 }

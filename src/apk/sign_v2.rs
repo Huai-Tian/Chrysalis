@@ -17,6 +17,8 @@ use x509_cert::{
     time::Validity,
 };
 
+mod development;
+
 const MAGIC: &[u8] = b"APK Sig Block 42";
 const ID: u32 = 0x7109871a;
 const V3: u32 = 0xf05368c0;
@@ -120,12 +122,19 @@ impl Identity {
 
     pub fn development() -> Result<Self> {
         let key = RsaPrivateKey::new(&mut OsRng, 2048).map_err(err)?;
+        Self::local(
+            key,
+            Validity::from_now(Duration::from_secs(315360000)).map_err(err)?,
+        )
+    }
+
+    fn local(key: RsaPrivateKey, validity: Validity) -> Result<Self> {
         let public = key.to_public_key().to_public_key_der().map_err(err)?;
         let signer = SigningKey::<Sha256>::new(key);
         let cert = CertificateBuilder::new(
             Profile::Root,
             1u32.into(),
-            Validity::from_now(Duration::from_secs(315360000)).map_err(err)?,
+            validity,
             "CN=Chrysalis local build".parse().map_err(err)?,
             public.as_bytes().try_into().map_err(err)?,
             &signer,

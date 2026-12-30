@@ -2,7 +2,7 @@
 
 [English](README.md) · [设计与格式](DESIGN.md) · [发布说明](CHANGELOG.md) · [许可](LICENSE)
 
-**Chrysalis 1.0.0** 将选定的 Android 方法编译为 C11，为每个 ABI 构建原生库，并按需加密资产。
+**Chrysalis 1.1.0** 将选定的 Android 方法编译为 C11，为每个 ABI 构建原生库，并按需加密资产。
 输出为已签名 APK 或待上传签名的 Android App Bundle。仅处理自有或已获授权的应用。
 运行时只检查本应用的代码和包体。
 
@@ -35,14 +35,35 @@ tool=./target/release/chrysalis
 ```
 
 1. 查看 `coverage.json` 中的 `by_backend`、`selected_by` 和 `skip_reason`。只有命中规则且受支持的方法会被改写。
-2. 将 `certificate_sha256` 与可信证书指纹比对，检查 `integrity_verified`、`verified_abis` 和 `native_warnings`。
+2. 将 `certificate_sha256` 与可信证书指纹比对，检查 `integrity_verified`、`dex_signature_check`、`verified_abis` 和 `native_warnings`。
    请覆盖所有计划分发的 ABI。原有第三方库的 ELF 内容保持不变。
 3. 在目标设备上冷启动并调用所选方法。`--auto-load-lib` 在 API 28 及以上通过组件工厂加载库，
    委托已有工厂并保留显式声明的 Application。未启用时请在首次调用前自行加载 `chrysalis_native`。
 
-APK 默认签名方案为 `v2`，`v2+v3` 使用同一身份生成两份签名。省略密钥和证书时，
-每次会生成**新的开发签名**。升级发布时请沿用原签名密钥并将其保存在仓库外。
-`--verify-integrity` 在 JNI 注册前校验签名和包体摘要。请直接分发产物，二次打包或换签可能导致校验失败。
+APK 默认签名方案为 `v2`，`v2+v3` 使用同一身份生成两份签名。升级发布时请沿用原签名密钥并将其保存在仓库外。
+`--verify-integrity` 在 JNI 注册前校验签名和包体摘要，同时在 DEX 中加入不对外导出的启动 Provider，
+通过 PackageManager 核对当前签名证书。指纹不符时抛出 `SecurityException`。
+请直接分发产物，二次打包或换签可能导致校验失败。
+
+### ABI 覆盖与并行构建
+
+有方法转为原生实现时，`--ndk` 配合 `--abi` 或重复传入的 `--so` 必须覆盖 APK、AAB
+已有原生库的 ABI，包括功能模块。缺库时默认拒绝打包。只有在分发渠道已限制设备架构时，
+例如只发给 arm64 设备，才使用 `--allow-missing-abi`。该选项保留原有库及缺库警告，分发范围仍由你控制。
+
+大程序默认按方法自动分块。可用 `--split-units 8` 指定最多八个 C 文件，或用
+`--split-units 1` 保留单文件。手动编译请用导出的 CMake 工程，所有分块按 ABI 链接成同一个库。
+报告中的 `native_units` 是实际生成的文件数，可用 `CMAKE_BUILD_PARALLEL_LEVEL` 控制并行任务数。
+分块能缩短大型项目的编译时间，也可能增大原生库。对包体大小敏感时，可与 `--split-units 1` 对照测量。
+
+### 可复现测试构建
+
+原生 Profile 加 `--seed 42`，固定输入、参数、工具链和签名身份后，可逐字节复现 C 源码、资产密文、
+资源映射、最终签名 APK 或未签名 AAB。种子仅用于测试，请将其视为公开信息。
+**正式发布请省略种子**，使每次构建重新生成掩码、资产密钥与 nonce。
+
+省略签名参数时，未设置种子的 APK 每次生成新的开发签名。指定种子时复用
+[本机开发密钥](DESIGN.md#reproducible-builds)。跨机器复现请显式传入同一套 `--sign-key` 和 `--sign-cert`。
 
 ## 方法选择
 
@@ -105,7 +126,7 @@ try (InputStream in = ChrysalisAssets.open(getAssets()::open, "models/a.bin")) {
 
 读取器在内存中用 AES-256-GCM 认证整个文件和路径。密文被改动或路径不符时抛出 `IOException`。
 普通 `AssetManager.open` 只能读到密文。请仅选择由这个 API 读取且内存足够容纳的文件，
-保留 `assets/dexopt/` 等平台文件。APK 启用资产加密时自动绑定签名与包体，每次最终打包都生成新密钥。
+保留 `assets/dexopt/` 等平台文件。APK 启用资产加密时自动开启两层校验。未设置种子时每次生成新密钥。
 
 离线 HTML、CSS 和外部 JS 可使用 [ChrysalisWebViewClient.java](runtime/assets_rt/ChrysalisWebViewClient.java)。
 把入口页放在 `assets/web/index.html`，打包时加入 `--encrypt-assets 'web/**'`。

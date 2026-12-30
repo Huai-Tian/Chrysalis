@@ -1,5 +1,26 @@
 use std::{fs, path::Path, process::Command};
 
+/// Use the actual manifest, never a glob over an earlier, larger export.
+pub fn extra_sources(dir: &Path) -> Vec<String> {
+    let count = fs::read(dir.join("coverage.json"))
+        .ok()
+        .map_or(1, |report| {
+            serde_json::from_slice::<serde_json::Value>(&report).unwrap()["native_units"]
+                .as_u64()
+                .unwrap() as usize
+        });
+    (1..count).map(chrysalis::engine::unit_name).collect()
+}
+
+#[cfg(windows)]
+pub fn response_file(dir: &Path) {
+    fs::write(
+        dir.join("units.rsp"),
+        extra_sources(dir).join("\r\n") + "\r\n",
+    )
+    .unwrap();
+}
+
 #[cfg(windows)]
 fn msvc() -> Option<Command> {
     use std::os::windows::process::CommandExt;
@@ -9,9 +30,11 @@ fn msvc() -> Option<Command> {
             "/nologo",
             "/std:c11",
             "/O2",
+            "/WX",
             "/TC",
             "/I.",
             "source.c",
+            "@units.rsp",
             "harness.c",
             "/Fe:run.exe",
         ]);
@@ -19,7 +42,7 @@ fn msvc() -> Option<Command> {
     }
     let setup = vcvars()?;
     let mut cmd = Command::new("cmd.exe");
-    cmd.env("TEST_VCVARS",setup).args(["/d","/c"]).raw_arg(r#"call "%TEST_VCVARS%" >nul && cl.exe /nologo /std:c11 /O2 /TC /I. source.c harness.c /Fe:run.exe"#);
+    cmd.env("TEST_VCVARS",setup).args(["/d","/c"]).raw_arg(r#"call "%TEST_VCVARS%" >nul && cl.exe /nologo /std:c11 /O2 /WX /TC /I. source.c @units.rsp harness.c /Fe:run.exe"#);
     Some(cmd)
 }
 #[cfg(windows)]
@@ -55,34 +78,37 @@ pub fn run(dir: &Path) {
     compile(dir)
 }
 
-/// Only the generated translation unit is inspected. The harness contains the expected literal.
+fn c_compiler() -> Option<std::ffi::OsString> {
+    std::env::var_os("CHRYSALIS_TEST_CC").or_else(|| {
+        ["cc", "gcc", "clang"]
+            .into_iter()
+            .find(|c| Command::new(c).arg("--version").output().is_ok())
+            .map(Into::into)
+    })
+}
+
+/// Inspect all generated objects. The separate harness contains the expected literal.
 pub fn assert_masked_object(dir: &Path, plaintext: &[u8]) {
     if !dir.join("run.exe").exists() {
         return;
     }
-    let object = dir.join("source.obj");
-    if !object.exists() {
-        let cc = ["cc", "gcc", "clang"]
-            .into_iter()
-            .find(|c| Command::new(c).arg("--version").output().is_ok())
-            .unwrap();
-        let status = Command::new(cc)
-            .current_dir(dir)
-            .args([
-                "-std=c11",
-                "-O2",
-                "-I.",
-                "-c",
-                "source.c",
-                "-o",
-                "source.obj",
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
+    for source in std::iter::once("source.c".to_owned()).chain(extra_sources(dir)) {
+        let object = dir.join(&source).with_extension("obj");
+        if !object.exists() {
+            let status = Command::new(c_compiler().unwrap())
+                .current_dir(dir)
+                .args(["-std=c11", "-O2", "-I.", "-c", &source, "-o"])
+                .arg(&object)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let data = fs::read(object).unwrap();
+        assert!(
+            !data.windows(plaintext.len()).any(|v| v == plaintext),
+            "{source}"
+        );
     }
-    let data = fs::read(object).unwrap();
-    assert!(!data.windows(plaintext.len()).any(|v| v == plaintext));
 }
 
 pub fn reader(dir: &Path, blob: &[u8], id: u32, item: &[u8]) {
@@ -131,15 +157,17 @@ pub fn runtime_limits(dir: &Path) {
 }
 
 fn compile(dir: &Path) {
-    let compiler = ["cc", "gcc", "clang"]
-        .into_iter()
-        .find(|c| Command::new(c).arg("--version").output().is_ok());
-    let mut cmd = if let Some(cmd) = msvc() {
+    #[cfg(windows)]
+    response_file(dir);
+    let mut cmd = if std::env::var_os("CHRYSALIS_TEST_CC").is_none()
+        && let Some(cmd) = msvc()
+    {
         eprintln!("Compiling C11 fixture with MSVC /std:c11 /O2");
         cmd
-    } else if let Some(cc) = compiler {
+    } else if let Some(cc) = c_compiler() {
+        eprintln!("Compiling C11 fixture with {cc:?} -O2 -Wall -Wextra -Werror");
         let mut cmd = Command::new(cc);
-        cmd.args([
+        cmd.args(extra_sources(dir)).args([
             "-std=c11",
             "-O2",
             "-Wall",

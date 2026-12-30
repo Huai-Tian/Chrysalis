@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/signature_probe.rs"]
+mod signature_probe;
 use chrysalis::{
     apk::zip,
     dex::{
@@ -49,9 +51,10 @@ fn d8(jar: &Path, input: &Path, dest: &Path) {
 fn link(dir: &Path) -> std::path::PathBuf {
     use std::os::windows::process::CommandExt;
     let setup = common::host::vcvars().expect("MSVC x64 setup");
+    common::host::response_file(dir);
     execute(Command::new("cmd.exe").current_dir(dir).env("TEST_VCVARS",setup)
         .args(["/d","/c"])
-        .raw_arg(r#"call "%TEST_VCVARS%" >nul && cl.exe /nologo /std:c11 /O2 /TC /LD /D_CRT_SECURE_NO_WARNINGS /I"%JAVA_HOME%\include" /I"%JAVA_HOME%\include\win32" chrysalis_native.c /Fe:probe.dll"#));
+        .raw_arg(r#"call "%TEST_VCVARS%" >nul && cl.exe /nologo /std:c11 /O2 /WX /TC /LD /D_CRT_SECURE_NO_WARNINGS /I"%JAVA_HOME%\include" /I"%JAVA_HOME%\include\win32" chrysalis_native.c @units.rsp /Fe:probe.dll"#));
     dir.join("probe.dll")
 }
 #[cfg(not(windows))]
@@ -61,7 +64,9 @@ fn link(dir: &Path) -> std::path::PathBuf {
     execute(
         Command::new("cc")
             .current_dir(dir)
-            .args(["-std=c11", "-O2", "-shared", "-fPIC", "-I"])
+            .args([
+                "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-I",
+            ])
             .arg(&include)
             .arg("-I")
             .arg(include.join(if cfg!(target_os = "macos") {
@@ -69,6 +74,7 @@ fn link(dir: &Path) -> std::path::PathBuf {
             } else {
                 "linux"
             }))
+            .args(common::host::extra_sources(dir))
             .args(["chrysalis_native.c", "-lm", "-o", "probe.so"]),
     );
     dir.join("probe.so")
@@ -154,6 +160,7 @@ fn android_d8_and_real_jni() {
         eprintln!("D8 + JVM {profile:?}, obfuscation seed {seed:?}");
         let key = (profile == Profile::MethodExtract).then_some([9; 32]);
         let mut options = NativeOptions {
+            split_units: (seed == Some(42)).then_some(4),
             obfuscate_native: seed.is_some(),
             encrypt_strings: profile != Profile::MethodExtract,
             ..Default::default()
@@ -166,13 +173,11 @@ fn android_d8_and_real_jni() {
             options.vmp_filters.push("demo.MathBox->edges64".into());
             options.vmp_filters.push("demo.MathBox->filledRange".into());
         }
-        let build = engine::pack(
+        let build = common::source_build(
             &input,
             profiles::create_with_options(profile, seed, key, options.clone()).unwrap(),
             Some("Ldemo/"),
-            None,
-        )
-        .unwrap();
+        );
         assert_eq!(build.coverage.selected, 17, "{:?}", build.coverage);
         assert!(
             build
@@ -201,6 +206,10 @@ fn android_d8_and_real_jni() {
         fs::write(&rewritten, &out["classes.dex"].data).unwrap();
         d8(jar, &rewritten, &path.join("roundtrip"));
         if let Some(c) = &build.source {
+            let c = std::iter::once(c)
+                .chain(&build.units)
+                .map(String::as_str)
+                .collect::<String>();
             assert_eq!(build.coverage.encrypted_strings, 2);
             assert!(!c.contains("Chrysalis_Literal_"));
             let ciphertexts: Vec<_> = c

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.0
+
+- Packaging translated methods now requires a Chrysalis library for each
+  native ABI in the input APK or bundle. `--allow-missing-abi` keeps the
+  warnings for distributions restricted to a subset of devices.
+- The NDK build compiles method groups in parallel. `--split-units N`
+  controls the count. All groups share a single CVM and JNI registration
+  entry point per ABI. Manual builds must compile the emitted CMake project.
+- `--seed` reproduces native sources, encrypted assets, resource maps,
+  signed APKs and unsigned AABs with fixed inputs, toolchain and signer.
+  Seeded APKs without a signer reuse a local development key. Omit the
+  seed for release builds.
+- APK integrity protection adds a private DEX provider that checks the
+  current signing certificate independently of native registration. AABs
+  leave this check to the final APK distribution process.
+
 ## 1.0.0
 
 This release keeps the existing profiles and package formats. It focuses on

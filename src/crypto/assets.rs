@@ -1,4 +1,5 @@
 //! Keep each asset at its original APK path. Bind the UTF-8 path as GCM AAD.
+use super::BuildRandom;
 use crate::{
     Error, Result,
     apk::zip::{Archive, Entry},
@@ -8,8 +9,8 @@ use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
-use rand::{RngCore, rngs::OsRng};
 use serde::de::{Deserializer, Error as _, SeqAccess, Visitor};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -98,25 +99,33 @@ fn aad(path: &str) -> Vec<u8> {
     [MAGIC.as_slice(), path.as_bytes()].concat()
 }
 
-pub fn seal(files: &mut Archive, names: &[String]) -> Result<Key> {
+pub fn seal(files: &mut Archive, names: &[String], random: &BuildRandom) -> Result<Key> {
     // Bound the allocation before serializing. ZIP names cannot contain controls
     // or backslashes, so only a literal quote needs JSON escaping.
     let mut remaining = INDEX_LIMIT - 1;
+    let mut manifest = Sha256::new();
     for path in names {
         crate::apk::zip::valid(path)?;
         let encoded = path.len() + 3 + path.matches('"').count();
         remaining = remaining
             .checked_sub(encoded)
             .ok_or(Error::Invalid("asset index too large"))?;
+        // Bind every path and byte before drawing the first nonce. Adding,
+        // moving or changing any asset changes the entire seeded key space.
+        let entry = files.get(path).ok_or(Error::Invalid("missing asset"))?;
+        manifest.update((path.len() as u64).to_le_bytes());
+        manifest.update(path.as_bytes());
+        manifest.update(Sha256::digest(&entry.data));
     }
+    let context = manifest.finalize();
     let mut key = Zeroizing::new([0; 32]);
-    OsRng.fill_bytes(&mut *key);
+    random.fill(b"asset-key", &context, &mut *key);
     let cipher = Aes256Gcm::new((&*key).into());
     let mut nonce = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce[..8]);
+    random.fill(b"asset-nonce", &context, &mut nonce[..8]);
     for (i, path) in names.iter().enumerate() {
         let file = files.get_mut(path).ok_or(Error::Invalid("missing asset"))?;
-        // ZIP32 has fewer than 65535 entries. A counter never repeats under this fresh key.
+        // ZIP32 has fewer than 65535 entries. Each path gets a unique counter.
         nonce[8..].copy_from_slice(&(i as u32).to_be_bytes());
         let encrypted = cipher
             .encrypt(
@@ -209,6 +218,37 @@ pub fn verify(files: &Archive, key: Option<Key>) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn deterministic_key_and_nonce_bind_every_plaintext_and_path() -> Result<()> {
+        let encrypt = |seed, other: &str, byte| -> Result<(Key, Vec<u8>)> {
+            let mut files = Archive::from([
+                ("assets/a".into(), Entry::new(vec![1, 2])),
+                (other.into(), Entry::new(vec![byte])),
+            ]);
+            let names = files.keys().cloned().collect::<Vec<_>>();
+            // Keep the outer plan constant to exercise the asset context itself.
+            let key = seal(
+                &mut files,
+                &names,
+                &BuildRandom::new(Some(seed), b"fixed-plan"),
+            )?;
+            verify(&files, Some(key.clone()))?;
+            Ok((key, files["assets/a"].data.clone()))
+        };
+        let (key, data) = encrypt(0, "assets/b", 0)?;
+        let (again, same) = encrypt(0, "assets/b", 0)?;
+        assert!(key == again && data == same);
+        for (other, changed) in [
+            encrypt(u64::MAX, "assets/b", 0)?,
+            encrypt(0, "assets/c", 0)?,
+            encrypt(0, "assets/b", 1)?,
+        ] {
+            assert!(key != other);
+            assert_ne!(data[8..20], changed[8..20]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reject_invalid_index_before_reading_the_tail() -> Result<()> {
         let mut files = Archive::from([("assets/a".into(), Entry::new(vec![]))]);
         for invalid in [
@@ -253,7 +293,7 @@ mod tests {
         for bad in ["", "/a", "../res", "assets/../a", "a\\b", "assets/no-match"] {
             assert!(select(&files, &[bad.into()]).is_err());
         }
-        let key = seal(&mut files, &names)?;
+        let key = seal(&mut files, &names, &BuildRandom::new(None, &[]))?;
         verify(&files, Some(key.clone()))?;
         assert!(verify(&files, None).is_err());
         let path = &names[0];

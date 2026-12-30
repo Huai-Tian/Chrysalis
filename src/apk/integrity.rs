@@ -1,8 +1,8 @@
 //! A single normalized unsigned ZIP digest covers every library and masked asset key.
 //! All ABIs store the same position table and masked pins, including for unselected ABIs.
 use super::{elf, sign_v2, zip};
+use crate::crypto::BuildRandom;
 use crate::{Error, Result, bytes::*, check, crypto::assets, engine::LIB, profiles::Coverage};
-use rand::{RngCore, rngs::OsRng};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 use zeroize::Zeroizing;
@@ -61,15 +61,25 @@ fn native_pad(header: &[u8], cert: &[u8], digest: &[u8], salt: &[u8]) -> Zeroizi
             .into(),
     )
 }
-pub fn native_declaration(root: &[u8; 32], bound: bool) -> String {
+pub fn native_declaration(root: &[u8; 32], bound: bool, split: bool) -> String {
     let mut s = String::from("#define CHRYSALIS_OBFUSCATE 1\n#include <stdint.h>\n");
+    let storage = if split { "" } else { "static " };
     if bound {
-        s += "#define CHRYSALIS_BOUND_NATIVE 1\nstatic volatile uint8_t chry_native_key[32];\n";
+        s += &format!(
+            "#define CHRYSALIS_BOUND_NATIVE 1\n{storage}volatile uint8_t chry_native_key[32];\n"
+        );
     } else {
         let init = root.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
-        s += &format!("static const volatile uint8_t chry_native_key[32]={{{init}}};\n");
+        s += &format!("{storage}const volatile uint8_t chry_native_key[32]={{{init}}};\n");
     }
     s
+}
+
+pub fn native_reference(bound: bool) -> String {
+    let qualifier = if bound { "" } else { "const " };
+    format!(
+        "#define CHRYSALIS_OBFUSCATE 1\n#include <stdint.h>\nextern {qualifier}volatile uint8_t chry_native_key[32];\n"
+    )
 }
 
 pub fn declaration(header: &[u8; HEADER], assets: bool, root: Option<&[u8; 32]>) -> String {
@@ -242,9 +252,9 @@ impl Layout {
     }
 }
 
-fn mask(dst: &mut [u8], bytes: impl IntoIterator<Item = u8>) {
+fn mask(dst: &mut [u8], bytes: impl IntoIterator<Item = u8>, random: &BuildRandom, domain: &[u8]) {
     let (pad, masked) = dst.split_at_mut(dst.len() / 2);
-    OsRng.fill_bytes(pad);
+    random.fill(domain, &[], pad);
     for ((v, m), plain) in masked.iter_mut().zip(pad).zip(bytes) {
         *v = plain ^ *m;
     }
@@ -255,9 +265,10 @@ pub fn bind_bundle(
     names: &[String],
     header: &[u8],
     key: assets::Key,
+    random: &BuildRandom,
 ) -> Result<()> {
     let mut masked = [0; 64];
-    mask(&mut masked, key.iter().copied());
+    mask(&mut masked, key.iter().copied(), random, b"aab-asset-mask");
     for name in names {
         let lib = &mut files
             .get_mut(name)
@@ -332,6 +343,7 @@ pub fn bind(
     header: &[u8; HEADER],
     cert: [u8; 32],
     key: Option<assets::Key>,
+    random: &BuildRandom,
 ) -> Result<()> {
     check(
         header.starts_with(MAGIC) || header.starts_with(BOUND),
@@ -341,7 +353,12 @@ pub fn bind(
     let mut payload = [0; TOTAL - HEADER];
     payload[..POSITIONS].copy_from_slice(&layout.positions()?);
     if let Some(key) = key {
-        mask(&mut payload[RECORD..], key.iter().copied());
+        mask(
+            &mut payload[RECORD..],
+            key.iter().copied(),
+            random,
+            b"apk-asset-mask",
+        );
     }
     let mut build_key = None;
     for lib in &layout.libs {
@@ -376,7 +393,7 @@ pub fn bind(
     let pins = &mut payload[POSITIONS..RECORD];
     if let Some(root) = build_key {
         let (pad, masked) = pins.split_at_mut(64);
-        OsRng.fill_bytes(&mut pad[32..]);
+        random.fill(b"native-salt", &digest, &mut pad[32..]);
         let wrapping = native_pad(header, &cert, &digest, &pad[32..]);
         for i in 0..32 {
             pad[i] = root[i] ^ wrapping[i];
@@ -389,7 +406,7 @@ pub fn bind(
             *v = plain ^ *m;
         }
     } else {
-        mask(pins, cert.into_iter().chain(digest));
+        mask(pins, cert.into_iter().chain(digest), random, b"apk-pins");
     }
     for lib in layout.libs {
         zip[lib.record..lib.record + RECORD].copy_from_slice(&payload[..RECORD]);

@@ -17,8 +17,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Work = Join-Path $Root 'out/device-v1'
-$Tool = Join-Path $Root 'target/release/chrysalis.exe'
+$Work = Join-Path $Root 'out/device-v11/smoke'
+$CargoTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
+$Tool = Join-Path $CargoTarget 'release/chrysalis.exe'
 $Adb = Join-Path $Sdk 'platform-tools/adb.exe'
 $Android = Join-Path $Sdk 'platforms/android-34/android.jar'
 $Bt = Join-Path $Sdk 'build-tools/36.0.0'
@@ -261,11 +262,17 @@ function New-Variant($Case,[string]$Backend) {
         }
     }
     $baseArgs += @('--ndk',$Ndk,'--abi',$Targets)
+    # The sample also ships x86 libraries. This smoke run targets ARM devices only.
+    if ($Case.Label -like 'Sample*') { $baseArgs += '--allow-missing-abi' }
     if ($Case.Assets.Count) { $baseArgs += @('--encrypt-assets',$Case.Pattern) }
+    $probeBuild = $CheckRejection -and $Case.Label -eq 'Self' -and $Backend -eq 'hybrid'
+    # This small fixture fits one unit by default. Exercise the split loader in both controls.
+    if ($probeBuild) { $baseArgs += @('--split-units','3') }
     $output = if ($bundle) { "$dir\protected.aab" } else { $apk }
     $report = Invoke-Checked $Tool ($baseArgs + @('-o',$output,'--auto-load-lib','--emit-c',"$dir\src")) | ConvertFrom-Json
     if ($bundle) { Export-UniversalApk $dir $output $apk }
-    if ($CheckRejection -and $Case.Label -eq 'Self' -and $Backend -eq 'hybrid') {
+    if ($probeBuild) {
+        if ($report.native_units -ne 3) { throw 'Expected three translation units for the signer probes' }
         $control = Join-Path $Work 'Probe-control'
         $null = New-Item -ItemType Directory -Path $control -Force
         $null = Invoke-Checked $Tool ($baseArgs + @('-o',"$control\signed.apk"))
@@ -290,6 +297,9 @@ function New-Variant($Case,[string]$Backend) {
     $verified | Set-Content "$dir\verify.json"
     $meta = $verified | ConvertFrom-Json
     if (!$bundle) {
+        if (!$meta.dex_signature_check -or $meta.dex_certificate_sha256 -ne $meta.certificate_sha256) {
+            throw 'Missing or incorrect DEX signer pin'
+        }
         if (!$meta.resources.stored -or !$meta.resources.aligned -or $report.resources.renamed_keys -lt 1 -or
             $report.resources.renamed_files -lt 1 -or $meta.resources.short_paths -lt $report.resources.renamed_files) {
             throw 'No validated APK resource renames'
@@ -433,15 +443,26 @@ function New-SplitVariant($Universal) {
 
 function New-RejectionProbes($Hybrid) {
     $null = Invoke-Checked 'cargo' @('run','--quiet','--locked','--release','--manifest-path',"$Root\Cargo.toml",'--example','device_integrity')
-    foreach ($mode in @('control','modified','binding','resigned')) {
+    foreach ($mode in @('control','modified','binding','auto-resigned','resigned','stripped')) {
         $dir = Join-Path $Work "Probe-$mode"
         $apk = Join-Path $dir 'signed.apk'
-        $check = if ($mode -eq 'control') { 'verify' } else { 'inspect' }
-        $json = Invoke-Checked $Tool @($check,$apk,'--json')
-        $json | Set-Content "$dir\$check.json"
-        $meta = $json | ConvertFrom-Json
-        if ($meta.auto_load_lib -or !$meta.has_integrity -or $meta.manifest.package -cne 'org.chrysalis.selftest') {
-            throw 'Wrong manual-load fixture'
+        $changedSigner = $mode -in @('auto-resigned','resigned','stripped')
+        if ($mode -eq 'stripped') {
+            # inspect deliberately rejects a bootstrap with no backing library.
+            $zip = [IO.Compression.ZipFile]::OpenRead($apk)
+            try {
+                if ($zip.Entries.FullName -match '\.so$') { throw 'Stripped fixture retains a native library' }
+            } finally { $zip.Dispose() }
+        } else {
+            $check = if ($mode -eq 'control') { 'verify' } else { 'inspect' }
+            $json = Invoke-Checked $Tool @($check,$apk,'--json')
+            $json | Set-Content "$dir\$check.json"
+            $meta = $json | ConvertFrom-Json
+            if ($meta.auto_load_lib -ne ($mode -eq 'auto-resigned') -or !$meta.has_integrity -or
+                !$meta.dex_signature_check -or $meta.dex_certificate_sha256 -ne $Hybrid.Cert -or
+                $meta.manifest.package -cne 'org.chrysalis.selftest') {
+                throw "Unexpected bootstrap or DEX signer pin for $mode"
+            }
         }
         Invoke-Checked "$Bt\zipalign.exe" @('-c','-P','16','-v','4',$apk) | Set-Content "$dir\zipalign.txt"
         $sig = Invoke-Checked 'java' @('-jar',"$Bt\lib\apksigner.jar",'verify','--verbose','--print-certs','--min-sdk-version','24','--max-sdk-version','36',$apk)
@@ -450,12 +471,18 @@ function New-RejectionProbes($Hybrid) {
             throw "Invalid APK v2+v3 for probe $mode"
         }
         $fingerprint = $Matches[1]
-        if (($fingerprint -eq $Hybrid.Cert) -eq ($mode -eq 'resigned')) { throw "Wrong certificate for probe $mode" }
+        if (($fingerprint -eq $Hybrid.Cert) -eq $changedSigner) { throw "Wrong certificate for probe $mode" }
         $probe = $Hybrid.PSObject.Copy()
         $probe.Mode=$mode
         $probe.Dir=$dir
         $probe.File=$apk
         $probe.Cert=$fingerprint
+        if ($mode -eq 'stripped') {
+            $probe.LibraryOffset=$null
+            $probe.Libraries=@()
+            $probe
+            continue
+        }
         $probe.LibraryOffset=[long]$meta.native_library_offsets.'lib/arm64-v8a/libchrysalis_native.so'
         $probe.Libraries = @($Hybrid.Libraries | ForEach-Object {
             $record = $_.PSObject.Copy()
@@ -487,11 +514,63 @@ function Get-AppPid([string]$PackageName) {
     return $value
 }
 
+function Get-TestFocus([string]$PackageName) {
+    return Get-DeviceText "dumpsys window | grep -F mCurrentFocus | grep -F '$PackageName/' || true"
+}
+
+# A changed signer stops startup before the Activity can catch a failed load.
+# Require the exact failure site for this UID, including when am reports "ok".
+function Test-SignerRejection($Case,$Variant,$Before,$Art) {
+    $package = $Case.Package
+    $dir = $Variant.Dir
+    $native = $Variant.Mode -eq 'auto-resigned'
+    $installed = Get-DeviceText "pm list packages -U $package"
+    if ($installed -notmatch "(?m)^package:$([regex]::Escape($package))\s+uid:(\d+)\s*$") {
+        throw "Missing UID for $package"
+    }
+    $appUid = $Matches[1]
+    $start = Get-DeviceText 'date +%s.%3N'
+    $activity = if ($native) { $Case.Activity } else { '.IntegrityProbe' }
+    Get-DeviceText "am start -W -n $package/$activity" | Set-Content "$dir\launch.txt"
+    Start-Sleep -Seconds $ObserveSeconds
+    $logs = Get-DeviceText "logcat -d -b main -b system -b crash --uid=$appUid -v threadtime -T $start"
+    $logs | Set-Content "$dir\logcat.txt"
+    if ((Get-AppPid $package) -or $Before -cne (Get-Tombstones) -or
+        !$logs.Contains("Process: $package, PID:") -or !$logs.Contains('FATAL EXCEPTION: main') -or
+        $logs -match 'Fatal signal|JNI DETECTED ERROR|Abort message|VerifyError|Resources\$NotFoundException|InflateException|CHRYSALIS_(SELFTEST|PROBE|ASSETS)|signer and package verified') {
+        throw "Unexpected startup result for $($Variant.Mode), see $dir\logcat.txt"
+    }
+    if ($native) {
+        if (!$logs.Contains('APK integrity rejected before registration') -or
+            !$logs.Contains('JNI_ERR returned from JNI_OnLoad') -or
+            !$logs.Contains('ChrysalisBootstrapFactory.<clinit>')) {
+            throw 'Expected JNI registration refusal in the automatic loader'
+        }
+        $site = 'JNI_OnLoad'
+    } else {
+        if (!$logs.Contains('Caused by: java.lang.SecurityException') -or
+            !$logs.Contains('org.chrysalis.bootstrap.ChrysalisSignatureProvider.onCreate(') -or
+            $logs -match 'UnsatisfiedLinkError|APK integrity rejected before registration') {
+            throw 'Expected a DEX signer refusal before any native load'
+        }
+        $site = 'ChrysalisSignatureProvider.onCreate'
+    }
+    $row = [ordered]@{
+        package=$package; mode=$Variant.Mode; art=$Art; certificate=$Variant.Cert
+        apk_sha256=(Get-FileHash -LiteralPath $Variant.File -Algorithm SHA256).Hash
+        result='PASS signer rejected before Activity'; rejected_by=$site; expected_termination=$true
+        observed_seconds=$ObserveSeconds; tombstones_changed=$false
+    }
+    $ProbeResults.Add($row)
+    $row | ConvertTo-Json | Set-Content "$dir\device.json"
+    Write-Host "$package $($Variant.Mode) ART $Art, signer rejected by $site"
+}
+
 function Test-Variant($Case,$Variant) {
     $package = $Case.Package
     $dir = $Variant.Dir
-    $isProbe = $Variant.Mode -in @('control','modified','binding','resigned')
-    $rejected = $Variant.Mode -in @('resigned','modified','binding')
+    $isProbe = $Variant.Mode -in @('control','modified','binding')
+    $rejected = $Variant.Mode -in @('modified','binding')
     $paths = @((Get-DeviceText "pm path $package") -split '\r?\n' -replace '^package:','')
     $nativeApk = @($paths | Where-Object { $_.EndsWith('/base.apk') -ne $SplitApks.IsPresent })
     if ($nativeApk.Count -ne 1) { throw "Failed to locate installed native APK for $package" }
@@ -502,6 +581,10 @@ function Test-Variant($Case,$Variant) {
     if ($art -notmatch 'Success|PERFORMED' -or $art -match 'fail|error') { throw "ART compile: $art" }
     $null = Get-DeviceText "am force-stop $package"
     if (Get-AppPid $package) { throw "Old process still running for $package" }
+    if ($Variant.Mode -in @('auto-resigned','resigned','stripped')) {
+        Test-SignerRejection $Case $Variant $before $art
+        return
+    }
     $launch = if ($isProbe) {
         Get-DeviceText "am start -W -n $package/.IntegrityProbe --ez reject $($rejected.ToString().ToLowerInvariant())"
     } else {
@@ -553,8 +636,16 @@ function Test-Variant($Case,$Variant) {
     if ((Get-AppPid $package) -ne $processId) { throw "Process died while reading maps" }
     $uiHash = $null
     if (!$isProbe) {
-        $focus = Get-DeviceText "dumpsys window | grep -F mCurrentFocus | grep -F '$package/' || true"
-        if (!$focus) { throw "Test app is not in the foreground. No screenshot taken for $package" }
+        # An installer overlay may briefly own focus. Never dismiss it or
+        # capture the screen of another app, even if our process is alive.
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Get-TestFocus $package)) {
+            if ($wait.Elapsed.TotalSeconds -ge 5 -or (Get-AppPid $package) -ne $processId) {
+                throw "Test app is not in the foreground. No screenshot taken for $package"
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if ((Get-AppPid $package) -ne $processId) { throw "Process changed while waiting for $package" }
         # Stream the image without the pre-7.4 PowerShell text pipeline.
         $capture = [Diagnostics.ProcessStartInfo]::new($Adb)
         $capture.UseShellExecute = $false
@@ -562,11 +653,15 @@ function Test-Variant($Case,$Variant) {
         $capture.RedirectStandardOutput = $true
         foreach ($arg in @('-s',$Serial,'exec-out','screencap','-p')) { $capture.ArgumentList.Add($arg) }
         $proc = [Diagnostics.Process]::Start($capture)
-        $png = [IO.File]::Create("$dir\ui.png")
+        $png = [IO.MemoryStream]::new()
         try {
             $proc.StandardOutput.BaseStream.CopyTo($png)
             $proc.WaitForExit()
             if ($proc.ExitCode -ne 0 -or $png.Length -lt 1024) { throw "Failed screen capture" }
+            if (!(Get-TestFocus $package) -or (Get-AppPid $package) -ne $processId) {
+                throw "Lost test window during screen capture for $package"
+            }
+            [IO.File]::WriteAllBytes("$dir\ui.png",$png.ToArray())
         } finally { $png.Dispose(); $proc.Dispose() }
         $uiHash = (Get-FileHash -LiteralPath "$dir\ui.png").Hash
     }
@@ -687,8 +782,7 @@ foreach ($case in $cases) {
     if ($CheckRejection -and $case.Label -eq 'Self') {
         $probes = @(New-RejectionProbes ($variants | Where-Object { $_.Profile -eq 'hybrid' }))
         if (!$BuildOnly) {
-            Invoke-DeviceCase $case $probes[0..2]
-            Invoke-DeviceCase $case @($probes[3])
+            foreach ($probe in $probes) { Invoke-DeviceCase $case @($probe) }
             ConvertTo-Json -InputObject $ProbeResults -Depth 5 | Set-Content -LiteralPath "$Work\probes.json"
         }
     }

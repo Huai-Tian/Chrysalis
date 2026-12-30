@@ -2,7 +2,7 @@
 
 [简体中文](README_ZH.md) · [Design](DESIGN.md) · [Release notes](CHANGELOG.md) · [License](LICENSE)
 
-**Chrysalis 1.0.0** compiles selected Android methods to C11, builds a native
+**Chrysalis 1.1.0** compiles selected Android methods to C11, builds a native
 library for each ABI and protects selected assets. It produces a signed APK or
 an unsigned Android App Bundle. Use it on apps you own or have permission to
 modify. The runtime checks only the app's code and package.
@@ -40,18 +40,45 @@ Replace the example prefixes with names in your final DEX.
 1. Read `by_backend`, `selected_by` and `skip_reason` in `coverage.json`.
    Only supported, selected methods change. Check the counts before shipping.
 2. Compare `certificate_sha256` with your trusted fingerprint. Check
-   `integrity_verified`, `verified_abis` and `native_warnings`. Include every
+   `integrity_verified`, `dex_signature_check`, `verified_abis` and `native_warnings`. Include every
    ABI you distribute. The packer preserves existing third-party ELF files.
 3. Test a cold launch and call the protected methods. `--auto-load-lib` uses
    a component factory on API 28+, delegates to an existing factory and
    preserves an explicit Application. Otherwise load `chrysalis_native` in
    your app before first use.
 
-The default signature scheme is `v2`. `v2+v3` uses one signer for both
-schemes. Omitting both identity flags creates a **fresh development key**.
-Keep the same private signing key outside the repository for updates.
+The default is `v2`. `v2+v3` uses one signer for both schemes. Supply your
+own key and certificate for updates. Store the key outside the repository.
 `--verify-integrity` checks signatures and the package digest before JNI
-registration. Ship that exact APK. Repacking or re-signing can invalidate it.
+registration. A private DEX startup provider also checks the current signing
+certificate through PackageManager. A mismatch throws `SecurityException`.
+Ship the exact APK. Repacking or re-signing can invalidate it.
+
+### ABI coverage and parallel builds
+
+When methods move to native code, `--ndk --abi` or repeated `--so` inputs
+must cover the ABIs already present in the APK or AAB, including feature
+libraries. A missing target stops packaging. Use `--allow-missing-abi` only
+when distribution is restricted separately, for example to arm64 devices.
+The flag leaves existing libraries in place and keeps the warnings.
+
+The compiler splits large programs automatically. Set `--split-units 8`
+for up to eight C files or `--split-units 1` for one. Use the emitted
+CMake project to link all files into one library per ABI. `native_units`
+reports the generated count. Set `CMAKE_BUILD_PARALLEL_LEVEL` to limit jobs.
+More files can reduce compile time and increase library size. Compare with
+`--split-units 1` when the download size matters.
+
+### Reproducible test builds
+
+Use `--seed 42` with a native profile and fix the input, options, toolchain
+and signing identity. This reproduces the C files, asset ciphertext, resource
+map and final signed APK or unsigned AAB. **Omit the seed for releases** to
+get fresh masks, asset keys and nonces. A seed is public test data.
+
+Without signing flags, an unseeded APK gets a fresh development identity.
+Seeded APKs reuse a private [local development key](DESIGN.md#reproducible-builds).
+For builds on different machines pass the same `--sign-key` and `--sign-cert`.
 
 ## Choose methods
 
@@ -121,7 +148,7 @@ The reader authenticates the entire file and its relative path in memory
 with AES-256-GCM. A changed byte or wrong path raises `IOException`.
 Ordinary `AssetManager.open` returns ciphertext. Select only files you read
 through this API and keep `assets/dexopt/` untouched. APK asset encryption
-automatically enables integrity checks. Each final build gets a fresh key.
+automatically enables both integrity checks. Unseeded builds get a fresh key.
 
 For trusted offline HTML, CSS and external JS, also include
 [ChrysalisWebViewClient.java](runtime/assets_rt/ChrysalisWebViewClient.java)

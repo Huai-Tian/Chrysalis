@@ -42,6 +42,7 @@ fn preserve_application_and_delegate_to_original_factory() {
         let packed = with_bootstrap(&input, &signer).unwrap();
         let checked = engine::verify(&packed.apk, None).unwrap();
         assert!(checked.auto_load_lib);
+        assert!(!checked.dex_signature_check && checked.dex_certificate_sha256.is_none());
         assert_eq!(
             checked.manifest.factory.as_deref(),
             Some("org.chrysalis.bootstrap.ChrysalisBootstrapFactory")

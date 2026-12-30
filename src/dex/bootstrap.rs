@@ -1,4 +1,4 @@
-//! Minimal DEX producer for the two known bootstrap classes. No compiler,
+//! Minimal DEX producer for the bootstrap classes. No compiler,
 //! templates with binary offsets, or prebuilt DEX assets are needed at pack time.
 use super::{
     parser::Dex,
@@ -6,6 +6,10 @@ use super::{
 };
 use crate::{Result, bytes::*, check};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod signature;
+pub use signature::PROVIDER;
+pub(crate) use signature::pin;
 
 pub const APP: &str = "Lorg/chrysalis/bootstrap/ChrysalisBootstrapApp;";
 pub const FACTORY: &str = "Lorg/chrysalis/bootstrap/ChrysalisBootstrapFactory;";
@@ -18,6 +22,8 @@ const INTENT: &str = "Landroid/content/Intent;";
 const LIB: &str = "chrysalis_native";
 type Proto = (&'static str, &'static [&'static str]);
 type Method<'a> = (&'a str, &'static str, Proto);
+type Field = (&'static str, &'static str, &'static str);
+const DELEGATE: Field = (FACTORY, "delegate", BASE);
 const VOID: Proto = ("V", &[]);
 const LOAD: Method = (SYSTEM, "loadLibrary", ("V", &[STRING]));
 const OVERRIDES: &[(&str, Proto)] = &[
@@ -50,7 +56,13 @@ const OVERRIDES: &[(&str, Proto)] = &[
 fn shorty((ret, args): Proto) -> String {
     std::iter::once(&ret)
         .chain(args)
-        .map(|s| s.as_bytes()[0] as char)
+        .map(|s| {
+            if s.starts_with('[') {
+                'L'
+            } else {
+                s.as_bytes()[0] as char
+            }
+        })
         .collect()
 }
 fn string_data(b: &mut Vec<u8>, s: &str) -> Result<()> {
@@ -60,21 +72,44 @@ fn string_data(b: &mut Vec<u8>, s: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn generate(original: Option<&str>, default_app: bool) -> Result<Vec<u8>> {
+pub(crate) fn generate(
+    original: Option<&str>,
+    default_app: bool,
+    auto: bool,
+    pin: Option<&[u8; 32]>,
+) -> Result<Vec<u8>> {
     check(
-        !matches!(original, Some(FACTORY | APP)),
+        !matches!(original, Some(FACTORY | APP | PROVIDER)),
         "recursive bootstrap",
     )?;
-    let mut defs = BTreeMap::from([(FACTORY, BASE)]);
-    if default_app {
-        defs.insert(APP, APPLICATION);
+    check(
+        auto || (pin.is_some() && original.is_none() && !default_app),
+        "empty bootstrap",
+    )?;
+    let mut defs = BTreeMap::new();
+    let mut methods = BTreeSet::new();
+    let mut fields = BTreeSet::new();
+    let mut strings = BTreeSet::new();
+    if auto {
+        defs.insert(FACTORY, BASE);
+        if default_app {
+            defs.insert(APP, APPLICATION);
+        }
+        methods.extend([LOAD, (FACTORY, "<clinit>", VOID)]);
+        strings.insert(LIB.to_owned());
     }
-    let mut methods = BTreeSet::from([LOAD, (FACTORY, "<clinit>", VOID)]);
+    if pin.is_some() {
+        defs.insert(PROVIDER, signature::PARENT);
+        methods.extend(signature::METHODS.iter().copied());
+        fields.extend(signature::FIELDS.iter().copied());
+        strings.insert("SHA-256".to_owned());
+    }
     for (&owner, &parent) in &defs {
         methods.insert((owner, "<init>", VOID));
         methods.insert((parent, "<init>", VOID));
     }
     if let Some(delegate) = original {
+        fields.insert(DELEGATE);
         methods.insert((delegate, "<init>", VOID));
         for &(name, sig) in OVERRIDES {
             methods.insert((FACTORY, name, sig));
@@ -87,7 +122,11 @@ pub fn generate(original: Option<&str>, default_app: bool) -> Result<Vec<u8>> {
         .map(|(i, m)| (m, i as u16))
         .collect();
     let mut types = BTreeSet::new();
-    let mut strings = BTreeSet::from([LIB.to_owned()]);
+    let fields: BTreeMap<_, _> = fields
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| (f, i as u16))
+        .collect();
     let mut protos = BTreeSet::new();
     for &(class, name, sig) in ids.keys() {
         types.extend([class, sig.0]);
@@ -95,8 +134,9 @@ pub fn generate(original: Option<&str>, default_app: bool) -> Result<Vec<u8>> {
         strings.extend([name.to_owned(), shorty(sig)]);
         protos.insert(sig);
     }
-    if original.is_some() {
-        strings.insert("delegate".into());
+    for &(owner, name, ty) in fields.keys() {
+        types.extend([owner, ty]);
+        strings.insert(name.to_owned());
     }
     strings.extend(types.iter().map(|s| s.to_string()));
     let mut strings: Vec<_> = strings.into_iter().collect();
@@ -119,7 +159,7 @@ pub fn generate(original: Option<&str>, default_app: bool) -> Result<Vec<u8>> {
         .map(|(i, sig)| (*sig, i as u16))
         .collect();
     let mut b = vec![0u8; 112];
-    b[..8].copy_from_slice(b"dex\n039\0");
+    b[..8].copy_from_slice(if auto { b"dex\n039\0" } else { b"dex\n035\0" });
     patch(&mut b, 36, 112);
     patch(&mut b, 40, 0x12345678);
     let mut sections = vec![(0u16, 1usize, 0usize)];
@@ -128,7 +168,7 @@ pub fn generate(original: Option<&str>, default_app: bool) -> Result<Vec<u8>> {
         (1, strings.len(), 4),
         (2, types.len(), 4),
         (3, protos.len(), 12),
-        (4, usize::from(original.is_some()), 8),
+        (4, fields.len(), 8),
         (5, ids.len(), 8),
         (6, defs.len(), 32),
     ] {
@@ -174,13 +214,10 @@ pub fn generate(original: Option<&str>, default_app: bool) -> Result<Vec<u8>> {
         }
     }
     sections.push((0x1001, lists.len(), start));
-    if original.is_some() {
-        patch(
-            &mut b,
-            table[4],
-            u32::from(ti[FACTORY]) | (u32::from(ti[BASE]) << 16),
-        );
-        patch(&mut b, table[4] + 4, u32::from(si["delegate"]));
+    for (&(owner, name, ty), &id) in &fields {
+        let p = table[4] + 8 * usize::from(id);
+        patch(&mut b, p, u32::from(ti[owner]) | (u32::from(ti[ty]) << 16));
+        patch(&mut b, p + 4, u32::from(si[name]));
     }
     let start = b.len();
     let mut bodies = BTreeMap::new();
@@ -224,13 +261,29 @@ pub fn generate(original: Option<&str>, default_app: bool) -> Result<Vec<u8>> {
                             ids[&(t, "<init>", VOID)],
                             0,
                             0x105b,
-                            0,
+                            fields[&DELEGATE],
                             0x0e,
                         ],
                     )
                 } else {
                     (1, 1, 1, 0x10001, vec![0x1070, super_id, 0, 0x0e])
                 }
+            }
+            "onCreate" if owner == PROVIDER => {
+                let cert = pin.ok_or(crate::Error::Invalid("missing DEX certificate"))?;
+                (
+                    6,
+                    1,
+                    3,
+                    1,
+                    signature::on_create(cert, &ids, &fields, &ti, si["SHA-256"]),
+                )
+            }
+            _ if owner == PROVIDER => {
+                // This non-exported provider exposes no data or operations.
+                let n = sig.1.len() as u16 + 1;
+                let ret = if sig.0 == "I" { 0x0f } else { 0x11 };
+                (n + 1, n, 0, 1, vec![0x12, ret])
             }
             _ => {
                 // Replace p0 with the original factory and forward the whole
@@ -243,7 +296,7 @@ pub fn generate(original: Option<&str>, default_app: bool) -> Result<Vec<u8>> {
                     1,
                     vec![
                         0x54,
-                        0,
+                        fields[&DELEGATE],
                         0x74 | (n << 8),
                         ids[&(BASE, name, sig)],
                         0,
@@ -298,7 +351,8 @@ pub fn generate(original: Option<&str>, default_app: bool) -> Result<Vec<u8>> {
             (members.len() - direct) as u8,
         ]);
         if field {
-            b.extend([0, 0x12]);
+            leb(&mut b, u32::from(fields[&DELEGATE]));
+            b.push(0x12);
         }
         for group in [true, false] {
             let mut prev = 0;

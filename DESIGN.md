@@ -1,4 +1,4 @@
-# Chrysalis 1.0.0 design
+# Chrysalis 1.1.0 design
 
 ## Scope and trust
 
@@ -65,7 +65,8 @@ an individual limit when the input, parsed data and generated output coexist.
    stable, re-encodes unstyled strings as UTF-16, updates resource IDs and
    inserts original literal values in `chrysalis.originalApplication` and
    `chrysalis.originalFactory` metadata. It refuses ambiguous attributes.
-   Without bootstrap the manifest remains unchanged. Optional APK resource
+   APK integrity also adds a private signature provider. With both startup
+   options disabled the manifest remains unchanged. Optional APK resource
    renaming uses the original manifest references and DEX literals before
    method rewriting. The output mapping stays outside the archive.
 3. Parse each `classes[N].dex` by its own IDs. Each `ProtectionProfile` receives
@@ -82,8 +83,9 @@ an individual limit when the input, parsed data and generated output coexist.
    program headers as described in the [Android page size guide](https://developer.android.com/guide/practices/page-sizes).
 6. Accept a PEM or DER unencrypted PKCS#8 RSA-2048 key and X.509 certificate
    together. Validate the key and compare its public key with the certificate's
-   SubjectPublicKeyInfo before signing. Omitting both options generates a fresh
-   key and self-signed development certificate. Sign the chunk digest using
+   SubjectPublicKeyInfo before signing. Without an explicit signer, normal
+   builds generate a fresh development identity and [seeded builds](#reproducible-builds)
+   reuse a local one. Sign the chunk digest using
    v2 algorithm `0x0103`. The verifier independently
    walks the signing block, verifies the signature, checks the certificate
    public key and recomputes the digest with the original directory offset.
@@ -221,7 +223,7 @@ paths against ELF headers and directory targeting.
   differ. Verify upload and delivery signatures independently.
 - The separate `CHRY-AAB-ASSET05` template occupies 112 bytes in a readable
   ELF LOAD. Its 48-byte header identifies the input and compilation plan.
-  The 64-byte slot contains a fresh 32-byte mask and masked AES key shared
+  The 64-byte slot contains a 32-byte mask and masked AES key shared
   across ABIs. The generated JNI entry becomes ready after registration.
   The GCM associated data uses the delivered `assets/...` name. Selectors
   also accept `base/assets/...`. Targeted paths subject to renaming are
@@ -260,6 +262,43 @@ A failed stage reports the target and CMake output. The working project
 is removed on success or error. An explicit `--emit-c` keeps a separate
 copy of the source and coverage report.
 
+Before native generation, a nonempty translation plan checks every
+`lib/<abi>/*.so` directory against the requested targets or ELF machine
+types. Bundles include base and feature modules. Missing ABIs fail together
+in sorted order. The source-only first pass and a plan with no translated
+methods are exempt. `--allow-missing-abi` skips just this comparison. It
+neither filters delivery nor repairs absent code. Restrict distribution
+separately and review `native_warnings` even after opting in.
+
+### Method groups
+
+The default C file count is the maximum of the ceiling of methods / 48,
+JNI sites / 128 and instructions / 4096. The result ranges from one to
+1,024 and never exceeds the number of selected methods for a nonempty
+plan. `--split-units N` overrides the target in this range. The source-only
+report and the final report include `native_units`. With external libraries
+this describes the current compiler plan, since ELF headers do not record
+the number of source files.
+
+Groups are contiguous in method order. The partitioner balances the
+remaining instruction count plus eight units of work per method and JNI
+site. Each group owns its wrappers and a local JNI switch. Global method,
+bytecode and site indices remain stable. `chrysalis_native.c` owns the
+single CVM, key storage, per-class native tables and `JNI_OnLoad`. The CVM
+checks the site's method bounds before invoking the wrapper's dispatcher.
+Extra files use matching C declarations and hidden linker visibility.
+Registration walks the class tables once, including classes that span groups.
+
+The generated CMake project names each file explicitly. Reusing an export
+directory cannot link stale units. Ninja compiles at most eight files
+concurrently by default, bounded by the host's available parallelism.
+A positive `CMAKE_BUILD_PARALLEL_LEVEL` overrides the job count. ABI builds
+run sequentially. Release builds use C11, `-O2`, warnings as errors,
+`-g0` to exclude temporary paths and a content-derived ELF build ID.
+Each file can emit its own copies of C inline helpers. To measure the
+tradeoff, compare the linked library size and the median build time with
+`--split-units 1` on the same method set, toolchain and ABI.
+
 The manual path runs `--emit-c` once and accepts one `--so` per ABI on the
 final invocation. Each file must be a little-endian ET_DYN ELF. Class and
 machine select the ABI independently of filenames. Every LOAD must have
@@ -290,7 +329,7 @@ for abi in arm64-v8a armeabi-v7a; do
   cmake -S out/native -B "out/$abi" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-21 -DCMAKE_BUILD_TYPE=Release
-  cmake --build "out/$abi"
+  cmake --build "out/$abi" --parallel 8
 done
 "$tool" pack app.apk -o protected.apk --profile dex2c --filter com.example.math. \
   --encrypt-strings --verify-integrity --auto-load-lib \
@@ -299,6 +338,37 @@ done
   --sign-key "$SIGN_KEY" --sign-cert "$SIGN_CERT"
 "$tool" verify protected.apk --json
 ```
+
+## Reproducible builds
+
+`--seed` accepts a u64 for the three native profiles. With byte-identical
+input, options, signer, locked dependencies, toolchain and target, tests
+compare complete exports, resource maps, libraries, signed APKs and unsigned
+AABs across fresh processes and temporary directories. A supplied `--so`
+is itself an input. External upload signing and Play-generated splits fall
+outside this comparison. `method-extract` keeps its independent CHRY key and
+nonce policy and rejects `--seed`.
+
+The compiler uses ordered collections and retains one generation order
+across units. The ZIP writer fixes timestamps and entry order. A separate
+SHA-256 domain combines the seed and the plan, which commits to the original
+archive digest and selected assets. Distinct labels produce the asset key,
+nonce prefix, APK or bundle asset masks, digest masks and native salt.
+Asset key and nonce derivation also commits to the ordered, length-prefixed
+paths and SHA-256 of every selected plaintext. Changing one byte or path
+changes both. The per-file counter prevents reuse within a build. All
+these values use OS randomness when the seed is absent. A 64-bit test
+seed is unsuitable for keeping secrets. Omit it for release builds.
+
+The seed never determines a signing key. A seeded APK without explicit
+credentials reuses `Chrysalis/seeded-dev.pk8` under `LOCALAPPDATA` on
+Windows, or `XDG_DATA_HOME` (default `~/.local/share`) on Unix. The first
+process creates a random private RSA key using atomic no-replace publication.
+Subsequent processes load that key. A fixed development certificate validity
+interval keeps time out of the DER. Losing the file changes the signer.
+For repeatability across machines supply the same `--sign-key` and
+`--sign-cert`. RSA blinding remains enabled and does not change PKCS#1 v1.5
+signature bytes.
 
 ## Hybrid selection and registration
 
@@ -441,8 +511,8 @@ same source export. A build template temporarily carries the build key
 the template commitment and equality across ABIs before replacing the
 entire mutable slot. The commitment stays inside the normalized package
 digest. Let `H` be the 48-byte plan header, `C` the SHA-256 of the signing
-certificate DER, `P` the normalized ZIP SHA-256 and `S` a fresh 32-byte
-random salt. All operands have fixed widths. Prefixes below are two bytes.
+certificate DER, `P` the normalized ZIP SHA-256 and `S` a 32-byte salt,
+random by default. All operands have fixed widths. Prefixes below are two bytes.
 
 ```text
 commitment = SHA-256(06 02 || H || K)
@@ -475,8 +545,9 @@ planned paths without encrypting the intermediate APK. Final packing writes
 the sorted JSON array to `assets/chrysalis/assets.v1` and stores ciphertext
 under the original file names. File names and approximate sizes remain visible.
 
-Rust uses AES-256-GCM with a new 32-byte OS-random key on each final build,
-independent of `--seed`. A nonce consists of eight fresh random bytes shared
+Rust uses AES-256-GCM with a new 32-byte OS-random key on each unseeded build.
+See [reproducible builds](#reproducible-builds) for the test-only deterministic
+path. A nonce consists of an eight-byte prefix shared
 by the build followed by the file's unique zero-based u32 big-endian ordinal.
 The eight header bytes are `43 48 52 41 01 00 00 00`. Each asset contains
 that header, the 12-byte nonce, ciphertext and a 16-byte tag. Additional
@@ -488,7 +559,7 @@ path ends the read before the remaining list can consume more memory.
 
 On direct APK builds asset selection implies integrity verification. No asset key is written
 to the C export, build report or sidecar. Each bundled ELF receives the same
-random mask and XOR-masked key. The generated JNI entry becomes usable only
+mask and XOR-masked key. The generated JNI entry becomes usable only
 after a successful `JNI_OnLoad`. It builds a platform `SecretKeySpec` and
 clears its temporary C and Java byte arrays. The zero-dependency
 [Java reader](runtime/assets_rt/ChrysalisAssets.java) uses the platform
@@ -536,6 +607,32 @@ and checks for a matching STORED library at its ELF ABI path. This detects
 missing or inconsistent pieces even after re-signing. A compatible ELF
 header alone cannot establish that a supplied library implements the right
 methods. Use identical filters in both passes and exercise startup on device.
+
+### DEX signing certificate check
+
+Final APKs with `--verify-integrity` (also enabled by encrypted assets)
+add a non-exported `ChrysalisSignatureProvider` with authority
+`<package>.chrysalis.signature` and maximum `android:initOrder`. Its
+`onCreate` receives a framework Context. It runs during provider startup
+in the application's default process. No application subclass, private API
+or native call is needed. Existing factories keep their delegates. A manual
+loader gets a provider-only DEX 035. Automatic loading shares the DEX 039
+with the factory. The factory may load the library before the provider
+runs, so native verification still precedes JNI registration.
+
+The check requests the app's own PackageInfo. API 28+ uses
+`GET_SIGNING_CERTIFICATES` and
+[`getApkContentsSigners()`](https://developer.android.com/reference/android/content/pm/SigningInfo#getApkContentsSigners())
+to pin the current signer. The older path uses `GET_SIGNATURES`. Exactly
+one signer must match the SHA-256 of the expected DER certificate.
+An empty, ambiguous or mismatched result throws `SecurityException`.
+This layer checks the signer only. Native verification covers the package.
+
+`inspect` checks the manifest entry and the complete regenerated DEX. It
+reports `dex_signature_check` and `dex_certificate_sha256`. `verify` also
+compares that pin to the verified APK certificate. A source-only pass has
+no final library binding. AABs have no final APK signer. Neither receives a
+DEX pin. Legacy APKs without a provider retain their original verification path.
 
 ## DEX and verifier invariants
 
@@ -648,8 +745,7 @@ The default mask is a cyclic 32-byte XOR stream. Native obfuscation gives
 each method its own mask and splits the two integer operand formats.
 The generator draws fresh entropy
 unless `--seed` is set.
-Reproducibility applies to the generated source for a fixed input and locked
-dependency versions. Signing keys and archive nonces remain independent.
+The [reproducibility contract](#reproducible-builds) also covers packaging.
 
 The first byte of an instruction is the permuted opcode. Operands follow in
 little-endian order. Unmarked operands are bytes. The encoder patches branch
@@ -724,7 +820,9 @@ parser branch.
   recursive acquisition past the inline stack, early returns, cleanup with a
   pending exception, the post-exit PC rule and both array register encodings.
   Two CVM seeds exercise all five randomized switches. MSVC uses
-  `/std:c11 /O2` and Android Release builds use NDK Clang `-O2`. Seeds 7 and
+  `/std:c11 /O2 /WX` and Android Release builds use NDK Clang `-O2`.
+  Set `CHRYSALIS_TEST_CC` to a GCC-compatible compiler executable to run
+  the mock JNI suite with `-Wall -Wextra -Werror` even on an MSVC host. Seeds 7 and
   42 exercise all three native profiles. Tests compare generated masks,
   expression shapes and same-seed reproducibility. The CHRY archive
   tests execute the C11 adapter and Java reader.
@@ -774,6 +872,14 @@ method ID and signature. The remaining definitions were 1,956 initializers,
 364 abstract methods and 31 existing native methods. This measures selection.
 The device run below exercised a smaller, explicitly filtered build.
 
+The split-unit suite executes all three native profiles through C11 mock
+JNI. The optional D8 and apksig suite round-trips the startup DEX, translates
+its actual check for a host-only JVM harness and supplies verified certificates
+from the control, a re-signed APK and a re-signed APK with no native libraries.
+The last APK supplies the unchanged provider code. The harness stubs Android
+framework calls and exercises the API 21/27 and 28/35/36 paths, empty and
+multiple signers and changed certificates. Host checks do not exercise ART startup.
+
 ## Device verification
 
 [device_smoke.ps1](scripts/device_smoke.ps1) uses PowerShell 7.3+, the SDK
@@ -784,12 +890,42 @@ removes each test install in a cleanup block. `-Target Self -BuildOnly` needs
 only the host. `-Target Both` also needs the owned sample described above.
 
 ```powershell
+.\scripts\device_smoke.ps1 -Target Self -Profile hybrid -CheckRejection -ObserveSeconds 10
 .\scripts\device_smoke.ps1 -Target Both -Profile hybrid -CheckRejection -CheckSampleMetadata -ObserveSeconds 10
 .\scripts\device_smoke.ps1 -Target Bundle -Profile hybrid -ObserveSeconds 10
 .\scripts\device_smoke.ps1 -Target Bundle -Profile hybrid -SplitApks -ObserveSeconds 10
 ```
 
-The release check used Android 15 (API 35) on arm64-v8a with 4 KiB pages.
+### Version 1.1
+
+`-CheckRejection` compiles the small hybrid fixture in three C files and
+writes receipts under `out/device-v11/smoke/`. The test differentiates
+registration failure from a signer exception during provider startup.
+
+| Change to the self-test APK | Required evidence on Android 15 |
+| --- | --- |
+| Same signer, modified asset or damaged key binding | Manual loader observes a refusal before registration. The asset key is unavailable. |
+| Different signer, automatic loader | The factory sees `JNI_ERR` from `JNI_OnLoad` before provider startup. |
+| Different signer, manual loader, libraries present or removed | `ChrysalisSignatureProvider.onCreate` throws `SecurityException` before the activity can load a library. |
+
+The last two rows require process termination and a matching exception
+stack in that installation's UID and time window. A generic launch failure
+or a missing library cannot establish a DEX signer rejection. The script
+counts these expected terminations separately from successful launches.
+
+An additional Android 15 run used automatic splitting on arm64 with 4 KiB
+pages. A larger fixture executed 111 methods across three files (57 direct,
+54 CVM). The owned sample selected two entry methods or five methods under
+the application package prefix. Each scope produced two files, preserved
+the original assets and used the ARM-only distribution override. Each of
+the three builds reproduced the signed APK byte for byte with a fixed seed
+and test identity. Both copies passed ART verification, cold launch and a
+ten-second foreground check. No resource failures or new tombstones appeared.
+
+### Earlier device checks
+
+The following historical results predate the 1.1 changes. The earlier check used Android 15 (API 35) on
+arm64-v8a with 4 KiB pages.
 NDK 28.2.13676358 built the arm64-v8a and armeabi-v7a libraries. All direct
 APKs used native transforms, string masking, resource renaming, APK binding
 and v2+v3 signing. The AAB runs used bundletool 1.18.3 to generate the
@@ -865,7 +1001,8 @@ The device executed the arm64 variant only. Android 14 and 16, execution
 on the other ABIs and a physical 16 KiB system remain untested. Two original
 armeabi-v7a libraries in the owned sample have 4 KiB ELF LOAD alignment.
 They require relinking by their maintainer for 16 KiB ELF alignment.
-The dual-ARM build deliberately leaves the sample's existing x86 and x86_64
+The dual-ARM smoke script uses `--allow-missing-abi` for the owned sample.
+That build deliberately leaves the sample's existing x86 and x86_64
 libraries unchanged and has no Chrysalis library for those architectures.
 Review `native_warnings` and select all target ABIs before release.
 

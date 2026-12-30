@@ -5,13 +5,13 @@ use crate::{
         zip::{self, Archive, Entry},
     },
     check,
-    crypto::{assets, container},
+    crypto::{BuildRandom, assets, container},
     dex::parser::Dex,
     ndk,
     profiles::{Coverage, ProtectionProfile},
 };
 use serde::Serialize;
-use std::{fs, io::Write, path::Path};
+use std::{collections::BTreeSet, fs, io::Write, path::Path};
 
 pub(crate) const MANIFEST: &str = "AndroidManifest.xml";
 pub const LIB: &str = "libchrysalis_native.so";
@@ -42,7 +42,10 @@ pub struct Packed {
     /// The final archive, either an APK or an unsigned AAB matching the input format.
     pub apk: Vec<u8>,
     pub coverage: Coverage,
+    /// Primary C source with the single registration entry point.
     pub source: Option<String>,
+    /// Additional translation units in deterministic link order.
+    pub units: Vec<String>,
     pub resource_mapping: Option<String>,
 }
 // Replace the directory entry, never truncate a pre-existing symlink or hard link target.
@@ -52,7 +55,15 @@ fn emit_file(path: &Path, name: &str, data: &[u8]) -> Result<()> {
     pending.persist(path.join(name)).map_err(|e| e.error)?;
     Ok(())
 }
-pub(crate) fn emit_sources(path: &Path, source: &str, coverage: &Coverage) -> Result<()> {
+pub fn unit_name(index: usize) -> String {
+    format!("chrysalis_unit_{index:04}.c")
+}
+pub(crate) fn emit_sources(
+    path: &Path,
+    source: &str,
+    units: &[String],
+    coverage: &Coverage,
+) -> Result<()> {
     fs::create_dir_all(path)?;
     if coverage.verify_integrity {
         emit_file(
@@ -68,16 +79,23 @@ pub(crate) fn emit_sources(path: &Path, source: &str, coverage: &Coverage) -> Re
             include_bytes!("../runtime/assets_rt/chrysalis_assets.h"),
         )?;
     }
+    let mut sources = String::new();
+    for (index, unit) in units.iter().enumerate() {
+        let name = unit_name(index + 1);
+        emit_file(path, &name, unit.as_bytes())?;
+        sources.push_str("\n  ");
+        sources.push_str(&name);
+    }
+    // Explicit source list: a previous export may have used more units.
+    let project =
+        include_str!("../runtime/common/CMakeLists.txt").replace("@CHRYSALIS_UNITS@", &sources);
     for (name, text) in [
         ("chrysalis_native.c", source),
         (
             "chrysalis_jni_rt.h",
             include_str!("../runtime/common/chrysalis_jni_rt.h"),
         ),
-        (
-            "CMakeLists.txt",
-            include_str!("../runtime/common/CMakeLists.txt"),
-        ),
+        ("CMakeLists.txt", project.as_str()),
     ] {
         emit_file(path, name, text.as_bytes())?;
     }
@@ -88,7 +106,7 @@ impl Packed {
     pub fn emit(&self, path: &Path) -> Result<()> {
         fs::create_dir_all(path)?;
         if let Some(source) = &self.source {
-            emit_sources(path, source, &self.coverage)?;
+            emit_sources(path, source, &self.units, &self.coverage)?;
         }
         emit_file(
             path,
@@ -120,6 +138,7 @@ pub struct PackOptions<'a> {
     pub filter: Option<&'a str>,
     pub so: Vec<&'a [u8]>,
     pub ndk: Option<ndk::Build<'a>>,
+    pub allow_missing_abi: bool,
     pub encrypt_assets: &'a [String],
     pub obfuscate_resources: bool,
     pub keep_res: &'a [String],
@@ -127,6 +146,28 @@ pub struct PackOptions<'a> {
     pub sign_scheme: Option<sign_v2::Scheme>,
     pub auto_load_lib: bool,
 }
+
+fn native_paths<'a>(
+    files: &'a Archive,
+    bundle: Option<&'a bundle::Bundle>,
+) -> impl Iterator<Item = &'a str> {
+    files
+        .keys()
+        .map(String::as_str)
+        .filter(|path| path.starts_with("lib/"))
+        .chain(bundle.into_iter().flat_map(bundle::Bundle::feature_libs))
+}
+
+fn input_abis<'a>(files: &'a Archive, bundle: Option<&'a bundle::Bundle>) -> BTreeSet<&'a str> {
+    native_paths(files, bundle)
+        .filter_map(|path| {
+            let (abi, file) = path.strip_prefix("lib/")?.split_once('/')?;
+            (!abi.is_empty() && !file.contains('/') && file.ends_with(".so") && file != LIB)
+                .then_some(abi)
+        })
+        .collect()
+}
+
 pub fn pack_with_options(
     input: &[u8],
     mut profile: Box<dyn ProtectionProfile>,
@@ -136,6 +177,7 @@ pub fn pack_with_options(
         filter,
         so,
         ndk,
+        allow_missing_abi,
         encrypt_assets,
         obfuscate_resources,
         keep_res,
@@ -184,9 +226,7 @@ pub fn pack_with_options(
         "refusing to replace an encrypted asset index",
     )?;
     check(
-        !files
-            .keys()
-            .any(|name| name.starts_with("lib/") && name.ends_with(&format!("/{LIB}"))),
+        !native_paths(&files, bundle.as_ref()).any(|name| name.rsplit('/').next() == Some(LIB)),
         "refusing to replace an existing native library",
     )?;
     files.retain(|name, _| !stale(name));
@@ -227,6 +267,31 @@ pub fn pack_with_options(
             entry.data = coverage.process(profile.as_mut(), index, &file, &entry.data, filter)?;
         }
     }
+    // Check before code generation and before launching even the first compiler.
+    // A source-only first pass intentionally has no target ABI yet.
+    if bundling && coverage.selected > 0 && !allow_missing_abi {
+        let targets = match &ndk {
+            Some(build) => build
+                .abis
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            None => so
+                .iter()
+                .map(|data| elf::validate(data, None))
+                .collect::<Result<_>>()?,
+        };
+        let missing = input_abis(&files, bundle.as_ref())
+            .difference(&targets)
+            .copied()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(Error::Build(format!(
+                "missing ABI coverage for {LIB}: {}. Translated methods require a native implementation on every shipped ABI. Extend --abi or supply --so for each missing ABI. Use --allow-missing-abi only for a deliberately restricted distribution",
+                missing.join(", ")
+            )));
+        }
+    }
     let mut artifacts = profile.finish()?;
     coverage.obfuscate_native = artifacts.native_key.is_some();
     coverage.encrypt_strings = artifacts.encrypt_strings;
@@ -254,12 +319,24 @@ pub fn pack_with_options(
     } else {
         None
     };
+    // Splitting is a compiler option, not a different registration contract
+    // for users passing --so after a separate --emit-c build.
+    coverage.native_units = usize::from(artifacts.source.is_some()) + artifacts.units.len();
+    let random = BuildRandom::new(artifacts.seed, plan.as_slice().as_flattened());
     if let (Some(root), Some(source)) = (artifacts.native_key.as_deref(), artifacts.source.as_mut())
     {
         source.insert_str(
             0,
-            &integrity::native_declaration(root, coverage.verify_integrity),
+            &integrity::native_declaration(
+                root,
+                coverage.verify_integrity,
+                !artifacts.units.is_empty(),
+            ),
         );
+        let reference = integrity::native_reference(coverage.verify_integrity);
+        for unit in &mut artifacts.units {
+            unit.insert_str(0, &reference);
+        }
     }
     if let Some(blob) = artifacts.container {
         files.insert(container::PATH.into(), Entry::new(blob));
@@ -272,7 +349,7 @@ pub fn pack_with_options(
             .as_deref()
             .ok_or(Error::Invalid("--so and --ndk require a native profile"))?;
         let compiled = ndk
-            .map(|build| build.compile(source, &coverage))
+            .map(|build| build.compile(source, &artifacts.units, &coverage))
             .transpose()?
             .unwrap_or_default();
         for data in compiled
@@ -301,7 +378,7 @@ pub fn pack_with_options(
             files.insert(integrity::PATH.into(), Entry::new(header.to_vec()));
         }
         if protect_assets {
-            asset_key = Some(assets::seal(&mut files, &asset_names)?);
+            asset_key = Some(assets::seal(&mut files, &asset_names, &random)?);
         }
     }
     if auto_load_lib {
@@ -309,27 +386,38 @@ pub fn pack_with_options(
             coverage.selected > 0 || protect_assets,
             "no native methods or assets selected for bootstrap",
         )?;
-        bootstrap::inject(&mut files, &original, aab)?;
     }
     let apk = if let Some(bundle) = bundle {
+        if auto_load_lib {
+            bootstrap::inject(&mut files, &original, true, true, None)?;
+        }
         let header = match (plan.as_ref(), asset_key) {
             (Some(header), Some(key)) => {
-                integrity::bind_bundle(&mut files, &names, header, key)?;
+                integrity::bind_bundle(&mut files, &names, header, key, &random)?;
                 header.as_slice()
             }
             _ => &[][..],
         };
         bundle.write(files, header)?
     } else {
-        let mut unsigned = zip::write(&files)?;
-        let ephemeral;
+        let development;
         let signer = match identity {
             Some(id) => id,
             None => {
-                ephemeral = sign_v2::Identity::development()?;
-                &ephemeral
+                development = if artifacts.seed.is_some() {
+                    sign_v2::Identity::seeded_development()?
+                } else {
+                    sign_v2::Identity::development()?
+                };
+                &development
             }
         };
+        coverage.dex_signature_check = bundling && coverage.verify_integrity;
+        if auto_load_lib || coverage.dex_signature_check {
+            let pin = coverage.dex_signature_check.then(|| signer.fingerprint());
+            bootstrap::inject(&mut files, &original, false, auto_load_lib, pin)?;
+        }
+        let mut unsigned = zip::write(&files)?;
         if let Some(header) = plan.filter(|_| bundling) {
             integrity::bind(
                 &mut unsigned,
@@ -337,6 +425,7 @@ pub fn pack_with_options(
                 &header,
                 signer.fingerprint(),
                 asset_key,
+                &random,
             )?;
         }
         signer.sign_with_scheme(&unsigned, sign_scheme.unwrap_or_default())?
@@ -350,6 +439,7 @@ pub fn pack_with_options(
         apk,
         coverage,
         source: artifacts.source,
+        units: artifacts.units,
         resource_mapping,
     })
 }
@@ -374,6 +464,8 @@ pub struct Inspection {
     pub aligned: bool,
     pub resources: Option<resources::Info>,
     pub auto_load_lib: bool,
+    pub dex_signature_check: bool,
+    pub dex_certificate_sha256: Option<String>,
     pub has_integrity: bool,
     pub integrity_verified: bool,
     pub verified_abis: Vec<String>,
@@ -388,7 +480,7 @@ pub struct Inspection {
     pub sign_scheme: Option<sign_v2::Scheme>,
 }
 fn inspect_files(files: Archive, bundle: Option<&bundle::Bundle>) -> Result<Inspection> {
-    use crate::dex::bootstrap::{APP, FACTORY};
+    use crate::dex::bootstrap::{self as stub, APP, FACTORY};
     let aab = bundle.is_some();
     let manifest = bundle::read_manifest(&files, aab)?;
     let display = |name: &str| {
@@ -399,14 +491,21 @@ fn inspect_files(files: Archive, bundle: Option<&bundle::Bundle>) -> Result<Insp
         }
     };
     let mut bootstrap_classes = 0;
+    let mut pin = None;
     let mut dex = vec![];
     let mut libraries = vec![];
     let mut native_warnings = vec![];
-    let mut other_abis = std::collections::BTreeSet::new();
     let mut native_library_offsets = std::collections::BTreeMap::new();
     for (name, e) in &files {
         if dex_number(name).is_some() {
             for d in Dex::parse_all(&e.data)? {
+                for _ in d.classes.iter().filter(|c| c.descriptor == stub::PROVIDER) {
+                    check(
+                        !aab && pin.is_none(),
+                        "unexpected or duplicate DEX signature provider",
+                    )?;
+                    pin = Some(stub::pin(&d)?);
+                }
                 bootstrap_classes += d
                     .classes
                     .iter()
@@ -433,7 +532,6 @@ fn inspect_files(files: Archive, bundle: Option<&bundle::Bundle>) -> Result<Insp
             if e.stored && name.ends_with(&format!("/{LIB}")) {
                 native_library_offsets.insert(display(name), e.offset);
             } else if let Some(dir) = name.split('/').nth(1) {
-                other_abis.insert(dir);
                 // Preserve application binaries. ZIP padding cannot repair a third-party ELF.
                 match elf::validate(&e.data, None) {
                     Err(error) => native_warnings.push(format!("{name}: {error}")),
@@ -446,7 +544,7 @@ fn inspect_files(files: Archive, bundle: Option<&bundle::Bundle>) -> Result<Insp
         }
     }
     if !native_library_offsets.is_empty() {
-        for abi in other_abis {
+        for abi in input_abis(&files, bundle) {
             if !native_library_offsets.contains_key(&display(&format!("lib/{abi}/{LIB}"))) {
                 native_warnings.push(format!(
                     "Package has {abi} libraries but no {LIB} for {abi}"
@@ -458,7 +556,9 @@ fn inspect_files(files: Archive, bundle: Option<&bundle::Bundle>) -> Result<Insp
         format: if aab { "aab" } else { "apk" },
         bundle_digest_verified: false,
         entries: files.len() + bundle.map_or(0, bundle::Bundle::extras),
-        auto_load_lib: bootstrap::verify(&files, &manifest, bootstrap_classes)?,
+        auto_load_lib: bootstrap::verify(&files, &manifest, bootstrap_classes, pin.as_ref())?,
+        dex_signature_check: pin.is_some(),
+        dex_certificate_sha256: pin.map(hex_fingerprint),
         has_integrity: files.contains_key(integrity::PATH),
         integrity_verified: false,
         verified_abis: vec![],
@@ -489,6 +589,10 @@ pub fn inspect(b: &[u8]) -> Result<Inspection> {
     inspect_files(files, bundle.as_ref())
 }
 
+fn hex_fingerprint(bytes: [u8; 32]) -> String {
+    bytes.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 pub fn verify(b: &[u8], key: Option<&[u8; 32]>) -> Result<Inspection> {
     let (files, bundle) = bundle::open(zip::read(b)?)?;
     if let Some(bundle) = bundle {
@@ -517,7 +621,14 @@ pub fn verify(b: &[u8], key: Option<&[u8; 32]>) -> Result<Inspection> {
     info.verified_abis = verified;
     info.sign_scheme = Some(scheme);
     info.verified_assets = info.encrypted_assets.len();
-    info.certificate_sha256 = Some(fingerprint.iter().map(|x| format!("{x:02x}")).collect());
+    let cert = hex_fingerprint(fingerprint);
+    check(
+        info.dex_certificate_sha256
+            .as_ref()
+            .is_none_or(|expected| *expected == cert),
+        "DEX integrity signer mismatch",
+    )?;
+    info.certificate_sha256 = Some(cert);
     info.verified_bodies = count;
     Ok(info)
 }

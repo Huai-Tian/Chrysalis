@@ -7,6 +7,7 @@ use chrysalis::{
 };
 use clap::{Parser, Subcommand};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -72,7 +73,41 @@ fn output_location(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn guard_outputs(args: &PackArgs, output: &Path, mapping: &Path) -> Result<()> {
+fn path_key(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    let path = PathBuf::from(path.to_string_lossy().to_lowercase());
+    path
+}
+
+struct OutputGuard {
+    inputs: BTreeSet<PathBuf>,
+    outputs: BTreeSet<PathBuf>,
+}
+impl OutputGuard {
+    fn include(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+        for path in paths {
+            let resolved = path_key(output_location(&path)?);
+            if self.inputs.contains(&resolved) {
+                return Err(Error::Invalid("output must differ from all input files"));
+            }
+            if !self.outputs.insert(resolved) {
+                return Err(Error::Invalid("conflicting output and sidecar paths"));
+            }
+        }
+        if self.outputs.iter().any(|path| {
+            path.ancestors()
+                .skip(1)
+                .any(|dir| self.outputs.contains(dir))
+        }) {
+            return Err(Error::Invalid(
+                "output file conflicts with an output directory",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn guard_outputs(args: &PackArgs, output: &Path, mapping: &Path) -> Result<OutputGuard> {
     let mut destinations = vec![output.to_owned()];
     if args.profile == Profile::MethodExtract && args.key_hex.is_none() {
         let key = output.with_added_extension("key");
@@ -101,33 +136,23 @@ fn guard_outputs(args: &PackArgs, output: &Path, mapping: &Path) -> Result<()> {
             destinations.push(dir.join(name));
         }
     }
-    let inputs = std::iter::once(&args.input)
+    let mut inputs = std::iter::once(&args.input)
         .chain(args.sign_key.iter())
         .chain(args.sign_cert.iter())
         .chain(&args.so)
-        .map(fs::canonicalize)
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let mut seen = std::collections::BTreeSet::new();
-    for dest in destinations {
-        let resolved = output_location(&dest)?;
-        if inputs.contains(&resolved) {
-            return Err(Error::Invalid("output must differ from all input files"));
-        }
-        #[cfg(windows)]
-        let resolved = PathBuf::from(resolved.to_string_lossy().to_lowercase());
-        if !seen.insert(resolved) {
-            return Err(Error::Invalid("conflicting output and sidecar paths"));
-        }
-    }
-    if seen
-        .iter()
-        .any(|path| path.ancestors().skip(1).any(|dir| seen.contains(dir)))
+        .map(|p| fs::canonicalize(p).map(path_key))
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    if let Ok(key) = Identity::development_key_path()
+        && let Ok(path) = output_location(&key)
     {
-        return Err(Error::Invalid(
-            "output file conflicts with an output directory",
-        ));
+        inputs.insert(path_key(path));
     }
-    Ok(())
+    let mut guard = OutputGuard {
+        inputs,
+        outputs: BTreeSet::new(),
+    };
+    guard.include(destinations)?;
+    Ok(guard)
 }
 
 #[derive(Parser)]
@@ -179,12 +204,15 @@ struct PackArgs {
     /// Split native integer constants, mix integer operations and separate CVM method masks.
     #[arg(long)]
     obfuscate_native: bool,
-    /// Bind the final library to the signing certificate and contents (APK only).
+    /// Bind native code to the package and check the current signing certificate in DEX (APK only).
     #[arg(long)]
     verify_integrity: bool,
     #[arg(long)]
     emit_c: Option<PathBuf>,
-    /// Reproduce CVM or obfuscated native source for tests. Omit for fresh masks.
+    /// Number of C translation units (1..1024, capped at method count). Default balances methods and JNI sites.
+    #[arg(long, value_name = "N")]
+    split_units: Option<usize>,
+    /// Reproduce native builds for tests. Seeded APKs reuse a local development key unless given a signer.
     #[arg(long)]
     seed: Option<u64>,
     /// Prebuilt native library. Repeat for each ABI, identified from ELF.
@@ -193,9 +221,12 @@ struct PackArgs {
     /// Compile C11 with this Android NDK and CMake in a temporary directory.
     #[arg(long, group = "library", requires = "abi")]
     ndk: Option<PathBuf>,
-    /// Comma-separated NDK targets. Each ABI may be requested once.
+    /// Comma-separated NDK targets. Cover all native ABIs in the input APK or AAB when translating methods.
     #[arg(long, value_delimiter = ',', requires = "ndk", value_parser = ["arm64-v8a","armeabi-v7a","x86","x86_64"])]
     abi: Vec<String>,
+    /// Permit missing --abi or --so targets for restricted distribution. Keeps original libraries and warnings.
+    #[arg(long, requires = "library")]
+    allow_missing_abi: bool,
     /// Encrypt assets by prefix or glob. Repeatable. Also pins the package on APK builds.
     #[arg(long = "encrypt-assets", value_name = "PATTERN")]
     encrypt_assets: Vec<String>,
@@ -274,6 +305,9 @@ fn show(info: engine::Inspection, json: bool) -> Result<()> {
         if info.auto_load_lib {
             println!("Verified Chrysalis native bootstrap");
         }
+        if let Some(pin) = info.dex_certificate_sha256 {
+            println!("DEX startup certificate SHA-256 {pin}");
+        }
         if info.integrity_verified {
             println!(
                 "Verified native signing identity and package digest for {}",
@@ -307,7 +341,7 @@ fn run(cmd: Command) -> Result<()> {
         Command::Pack(args) => {
             let output = std::path::absolute(&args.output)?;
             let mapping = output.with_file_name("res_mapping.txt");
-            guard_outputs(&args, &output, &mapping)?;
+            let mut guard = guard_outputs(&args, &output, &mapping)?;
             let PackArgs {
                 input,
                 output: _,
@@ -319,10 +353,12 @@ fn run(cmd: Command) -> Result<()> {
                 obfuscate_native,
                 verify_integrity,
                 emit_c,
+                split_units,
                 seed,
                 so,
                 ndk,
                 abi,
+                allow_missing_abi,
                 encrypt_assets,
                 obfuscate_resources,
                 keep_res,
@@ -365,6 +401,7 @@ fn run(cmd: Command) -> Result<()> {
                 seed,
                 key,
                 profiles::NativeOptions {
+                    split_units,
                     obfuscate_native,
                     dex2c_filters,
                     vmp_filters,
@@ -386,6 +423,7 @@ fn run(cmd: Command) -> Result<()> {
                     filter: filter.as_deref(),
                     so: libs.iter().map(Vec::as_slice).collect(),
                     ndk: ndk.as_deref().map(|root| ndk::Build { root, abis: &abi }),
+                    allow_missing_abi,
                     encrypt_assets: &encrypt_assets,
                     obfuscate_resources,
                     keep_res: &keep_res,
@@ -394,6 +432,11 @@ fn run(cmd: Command) -> Result<()> {
                     auto_load_lib,
                 },
             )?;
+            if let Some(dir) = &emit_c
+                && !build.units.is_empty()
+            {
+                guard.include((1..=build.units.len()).map(|i| dir.join(engine::unit_name(i))))?;
+            }
             // Keep the old archive intact if writing, syncing or emitting a report fails.
             // A temporary file in the destination directory stays on the same filesystem.
             let parent = output

@@ -212,6 +212,8 @@ fn emitted_files_never_truncate_inputs_or_link_targets() {
                 "dex2c",
                 "--emit-c",
                 ".",
+                "--split-units",
+                "4",
                 "-o",
                 output,
             ])
@@ -219,7 +221,12 @@ fn emitted_files_never_truncate_inputs_or_link_targets() {
             .unwrap()
     };
     fs::write(dir.join("input.apk"), &input).unwrap();
-    for name in ["coverage.json", "chrysalis_native.c", "CMakeLists.txt"] {
+    for name in [
+        "coverage.json",
+        "chrysalis_native.c",
+        "chrysalis_unit_0003.c",
+        "CMakeLists.txt",
+    ] {
         fs::write(dir.join(name), &input).unwrap();
         assert!(!run(name, "out.apk").status.success());
         assert!(!run("input.apk", name).status.success());

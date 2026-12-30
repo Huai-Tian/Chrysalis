@@ -5,6 +5,10 @@ const NONE: u32 = u32::MAX;
 pub(super) const NAME: u32 = 0x01010003;
 pub(super) const VALUE: u32 = 0x01010024;
 pub(super) const FACTORY: u32 = 0x0101057a;
+const EXPORTED: u32 = 0x01010010;
+const AUTHORITIES: u32 = 0x01010018;
+const INIT_ORDER: u32 = 0x0101001a;
+const SIGNATURE_PROVIDER: &str = "org.chrysalis.bootstrap.ChrysalisSignatureProvider";
 const START: u16 = 0x102;
 const END: u16 = 0x103;
 const MAP: u16 = 0x180;
@@ -15,6 +19,8 @@ pub struct Manifest {
     pub application: Option<String>,
     pub factory: Option<String>,
     pub metadata: std::collections::BTreeMap<String, String>,
+    #[serde(skip)]
+    pub signature_provider: bool,
 }
 pub(super) fn length(b: &[u8], p: &mut usize, utf8: bool) -> Result<usize> {
     let mut unit = || -> Result<usize> {
@@ -73,6 +79,7 @@ enum Element {
     Manifest,
     Application,
     Metadata,
+    Provider,
     Other,
 }
 
@@ -111,6 +118,7 @@ struct Document {
     ids: Vec<u32>,
     nodes: Vec<Vec<u8>>,
     app: Option<usize>,
+    signature_authority_taken: bool,
     styled: bool,
     manifest: Manifest,
 }
@@ -135,6 +143,8 @@ impl Document {
         )?;
         let mut seen = std::collections::BTreeSet::new();
         let (mut key, mut value) = (None, None);
+        let (mut private, mut ordered, mut named, mut authority) = (false, false, false, false);
+        let mut uses_authority = false;
         for attr in c[start..].chunks_exact(width).take(count) {
             let uri = int(attr, 0)?;
             let namespace = if uri == NONE {
@@ -156,6 +166,31 @@ impl Document {
                 lookup(&self.strings, raw)?;
             }
             let text = typed_value(&attr[12..], &self.strings, &mut self.references)?;
+            if matches!(element, Element::Provider) && namespace == ANDROID {
+                let id = self.ids.get(off(attr, 4)?).copied().unwrap_or_default();
+                match name {
+                    "name" if text == Some(SIGNATURE_PROVIDER) => {
+                        check(id == NAME, "invalid signature provider name")?;
+                        named = true;
+                    }
+                    "authorities" => {
+                        if let (Some(package), Some(names)) = (&self.manifest.package, text) {
+                            let expected = format!("{package}.chrysalis.signature");
+                            authority = id == AUTHORITIES && names == expected;
+                            uses_authority = names.split(';').any(|v| v == expected);
+                        }
+                    }
+                    "exported" => {
+                        private = id == EXPORTED && attr[15] == 0x12 && int(attr, 16)? == 0
+                    }
+                    "initOrder" => {
+                        ordered = id == INIT_ORDER
+                            && attr[15] == 0x10
+                            && int(attr, 16)? == i32::MAX as u32
+                    }
+                    _ => {}
+                }
+            }
             let cost = name.len() + namespace.len() + text.map_or(0, str::len);
             *budget = budget
                 .checked_sub(cost)
@@ -183,6 +218,24 @@ impl Document {
                 _ => {}
             }
         }
+        if named {
+            check(
+                !self.manifest.signature_provider
+                    && !self.signature_authority_taken
+                    && count == 4
+                    && private
+                    && ordered
+                    && authority,
+                "invalid or duplicate signature provider",
+            )?;
+            self.manifest.signature_provider = true;
+        } else if uses_authority {
+            check(
+                !self.manifest.signature_provider,
+                "signature provider authority collision",
+            )?;
+        }
+        self.signature_authority_taken |= uses_authority;
         if let Some(k) = key {
             let previous = self
                 .manifest
@@ -236,6 +289,7 @@ impl Document {
             ids,
             nodes: vec![],
             app: None,
+            signature_authority_taken: false,
             styled: off(first, 12)? != 0,
             manifest: Manifest::default(),
         };
@@ -293,6 +347,12 @@ impl Document {
                                     && doc.string(stack[1].1)? == "application" =>
                             {
                                 Element::Metadata
+                            }
+                            (2, NONE, "provider")
+                                if stack[1].0 == NONE
+                                    && doc.string(stack[1].1)? == "application" =>
+                            {
+                                Element::Provider
                             }
                             _ => Element::Other,
                         };
@@ -359,14 +419,25 @@ fn attr(ns: u32, name: u32, val: u32) -> Vec<u8> {
         .flat_map(u32::to_le_bytes)
         .collect()
 }
+fn numeric(ns: u32, name: u32, ty: u32, value: u32) -> Vec<u8> {
+    [ns, name, NONE, (ty << 24) | 8, value]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
 
 /// Change only requested application attributes. Retain original pool indices.
 pub fn edit(b: &[u8], application: Option<&str>, factory: Option<&str>) -> Result<Vec<u8>> {
-    edit_inner(b, application, factory, false)
+    edit_inner(b, application, factory, false, false)
 }
 
-pub(crate) fn bootstrap(b: &[u8], application: &str, factory: &str) -> Result<Vec<u8>> {
-    edit_inner(b, Some(application), Some(factory), true)
+pub(crate) fn bootstrap(
+    b: &[u8],
+    components: Option<(&str, &str)>,
+    signature: bool,
+) -> Result<Vec<u8>> {
+    let (application, factory) = components.unzip();
+    edit_inner(b, application, factory, components.is_some(), signature)
 }
 
 fn edit_inner(
@@ -374,6 +445,7 @@ fn edit_inner(
     application: Option<&str>,
     factory: Option<&str>,
     archive_original: bool,
+    signature: bool,
 ) -> Result<Vec<u8>> {
     let mut d = Document::parse(b)?;
     check(!d.styled, "editing styled AXML pools is unsupported")?;
@@ -397,6 +469,37 @@ fn edit_inner(
     let value = d.intern("value", VALUE);
     let meta = d.intern("meta-data", 0);
     let mut added = vec![];
+    if signature {
+        check(
+            !d.signature_authority_taken,
+            "signature provider authority collision",
+        )?;
+        let package = d
+            .manifest
+            .package
+            .as_deref()
+            .ok_or(Error::Invalid("signature provider requires a package name"))?;
+        check(
+            package.split('.').all(|p| {
+                !p.is_empty() && p.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'_')
+            }),
+            "invalid package for signature provider",
+        )?;
+        let authority = format!("{package}.chrysalis.signature");
+        let tag = d.intern("provider", 0);
+        let attributes = [
+            attr(ns, name, d.intern(SIGNATURE_PROVIDER, 0)),
+            numeric(ns, d.intern("exported", EXPORTED), 0x12, 0),
+            attr(
+                ns,
+                d.intern("authorities", AUTHORITIES),
+                d.intern(&authority, 0),
+            ),
+            numeric(ns, d.intern("initOrder", INIT_ORDER), 0x10, i32::MAX as u32),
+        ];
+        added.push(node(START, NONE, tag, &attributes)?);
+        added.push(node(END, NONE, tag, &[])?);
+    }
     for (new, label, id, key) in [
         (application, "name", NAME, "chrysalis.originalApplication"),
         (

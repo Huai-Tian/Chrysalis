@@ -27,6 +27,7 @@ pub enum Profile {
 
 #[derive(Clone, Default)]
 pub struct NativeOptions {
+    pub split_units: Option<usize>,
     pub obfuscate_native: bool,
     pub dex2c_filters: Vec<String>,
     pub vmp_filters: Vec<String>,
@@ -38,6 +39,8 @@ pub struct NativeOptions {
 pub struct Artifacts {
     pub native_key: Option<zeroize::Zeroizing<[u8; 32]>>,
     pub source: Option<String>,
+    pub units: Vec<String>,
+    pub seed: Option<u64>,
     pub container: Option<Vec<u8>>,
     pub encrypt_strings: bool,
     pub encrypted_strings: usize,
@@ -145,13 +148,21 @@ impl ProtectionProfile for Compiler {
         })
     }
     fn finish(self: Box<Self>) -> Result<Artifacts> {
+        let ranges = self.program.ranges(self.options.split_units);
         let cvm = if self.program.vm_count > 0 {
-            Some(dex_vmp::Cvm::build(&self.program, self.seed)?)
+            Some(dex_vmp::Cvm::build(
+                &self.program,
+                self.seed,
+                ranges.len() > 1,
+            )?)
         } else {
             None
         };
+        let (main, units) = self.program.render(cvm, ranges);
         Ok(Artifacts {
-            source: Some(self.program.render(cvm)),
+            source: Some(main),
+            units,
+            seed: self.seed,
             native_key: self.program.key,
             container: None,
             encrypt_strings: self.options.encrypt_strings,
@@ -174,10 +185,14 @@ pub fn create_with_options(
     mut options: NativeOptions,
 ) -> Result<Box<dyn ProtectionProfile>> {
     check(
-        seed.is_none()
-            || matches!(profile, Profile::DexVmp | Profile::Hybrid)
-            || options.obfuscate_native,
-        "--seed requires dex-vmp, hybrid or --obfuscate-native",
+        seed.is_none() || profile != Profile::MethodExtract,
+        "--seed requires a native profile",
+    )?;
+    check(
+        options
+            .split_units
+            .is_none_or(|n| profile != Profile::MethodExtract && (1..=jni::MAX_UNITS).contains(&n)),
+        "--split-units requires a native profile and a count from 1 to 1024",
     )?;
     check(
         profile == Profile::Hybrid
@@ -226,6 +241,8 @@ pub struct Coverage {
     pub skipped: usize,
     pub by_backend: std::collections::BTreeMap<&'static str, usize>,
     pub native_abis: Vec<String>,
+    pub native_units: usize,
+    pub dex_signature_check: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub native_warnings: Vec<String>,
     pub encrypted_assets: Vec<String>,
@@ -257,6 +274,8 @@ impl Coverage {
             selected: 0,
             skipped: 0,
             native_abis: vec![],
+            native_units: 0,
+            dex_signature_check: false,
             native_warnings: vec![],
             encrypted_assets: vec![],
             by_backend: if profile == "hybrid" {

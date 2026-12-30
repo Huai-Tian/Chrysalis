@@ -123,6 +123,16 @@ impl Bundle {
         self.extra.len()
     }
 
+    /// Feature splits can affect the ABIs chosen for the whole application.
+    /// Do not interpret paths in the bundle's metadata as installable files.
+    pub fn feature_libs(&self) -> impl Iterator<Item = &str> {
+        self.extra.keys().filter_map(|path| {
+            let (module, name) = path.split_once('/')?;
+            (module != "BUNDLE-METADATA" && module != "META-INF" && name.starts_with("lib/"))
+                .then_some(name)
+        })
+    }
+
     pub fn prepare(&self, names: &[String]) -> Result<()> {
         check(
             !self.extra.contains_key(INDEX),

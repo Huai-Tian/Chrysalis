@@ -7,6 +7,9 @@ use crate::{bytes::modified_utf8, check};
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::ops::Range;
+
+pub(super) const MAX_UNITS: usize = 1024;
 
 pub struct Function {
     pub vm_id: Option<usize>,
@@ -21,6 +24,17 @@ pub struct Function {
     pub instructions: Vec<DalvikInsn>,
     pub handlers: Vec<Handler>,
     pub bridges: BTreeMap<usize, usize>,
+}
+impl Function {
+    fn declaration(&self, index: usize) -> String {
+        let ty = ctype(&self.ret);
+        let receiver = if self.is_static { "jclass" } else { "jobject" };
+        let mut out = format!("{ty} JNICALL native_{index}(JNIEnv *e, {receiver} self");
+        for (j, t) in self.params.iter().enumerate() {
+            let _ = write!(out, ", {} a{j}", ctype(t));
+        }
+        out + ")"
+    }
 }
 #[derive(Default)]
 pub struct Program {
@@ -543,97 +557,184 @@ impl Program {
         });
         Ok(())
     }
-    pub fn render(&self, vm: Option<super::dex_vmp::Cvm>) -> String {
+    // Keep global method/site order independent of the number of compiler jobs.
+    // The cost of optimizing a large JNI switch dominates many real builds.
+    pub fn ranges(&self, requested: Option<usize>) -> Vec<Range<usize>> {
+        let methods = self.funcs.len();
+        let insns = self
+            .funcs
+            .iter()
+            .map(|f| f.instructions.len())
+            .sum::<usize>();
+        let auto = methods
+            .div_ceil(48)
+            .max(self.bridges.len().div_ceil(128))
+            .max(insns.div_ceil(4096));
+        let count = requested.unwrap_or(auto).min(methods).clamp(1, MAX_UNITS);
+        let mut ranges = Vec::with_capacity(count);
+        let mut start = 0;
+        let mut remaining = 8 * methods + insns + 8 * self.bridges.len();
+        for left in (2..=count).rev() {
+            let target = remaining.div_ceil(left);
+            let mut cost = 0;
+            let mut end = start;
+            while end < methods - (left - 1) && cost < target {
+                let method = &self.funcs[end];
+                cost += 8 + method.instructions.len() + 8 * method.bridges.len();
+                end += 1;
+            }
+            ranges.push(start..end);
+            remaining -= cost;
+            start = end;
+        }
+        ranges.push(start..methods);
+        ranges
+    }
+
+    fn unit_prelude(
+        &self,
+        range: Range<usize>,
+        primary: bool,
+        vm: Option<&super::dex_vmp::Cvm>,
+    ) -> String {
         let mut out = String::new();
         if self.literal_size != 0 {
             let _ = writeln!(out, "#define CHRYSALIS_LITERAL_SIZE {}", self.literal_size);
         }
-        out += "#include \"chrysalis_jni_rt.h\"\n#ifdef CHRYSALIS_INTEGRITY\n#include \"chrysalis_integrity.h\"\n#endif\n#ifdef CHRYSALIS_ASSETS\n#include \"chrysalis_assets.h\"\n#endif\n\nstatic void bridge(JNIEnv *e, R *r, R *result, unsigned site) {\n  (void)e; (void)r; (void)result;\n  switch (site) {\n";
-        for (i, code) in self.bridges.iter().enumerate() {
-            out += &format!("  case {i}: {{\n    {code}\n    break;\n  }}\n");
+        out += "#include \"chrysalis_jni_rt.h\"\n";
+        if primary {
+            out += "#ifdef CHRYSALIS_INTEGRITY\n#include \"chrysalis_integrity.h\"\n#endif\n#ifdef CHRYSALIS_ASSETS\n#include \"chrysalis_assets.h\"\n#endif\n";
         }
-        out += "  default: break;\n  }\n}\n\n";
-        if let Some(vm) = &vm {
-            out += &vm.source();
+        let functions = &self.funcs[range];
+        let needs_vm = functions.iter().any(|f| f.vm_id.is_some());
+        if primary || needs_vm || functions.iter().any(|f| !f.bridges.is_empty()) {
+            out += "\nstatic void bridge(JNIEnv *e, R *r, R *result, unsigned site) {\n  (void)e; (void)r; (void)result;\n  switch (site) {\n";
+            for &i in functions.iter().flat_map(|f| f.bridges.values()) {
+                let _ = writeln!(
+                    out,
+                    "  case {i}: {{\n    {}\n    break;\n  }}",
+                    self.bridges[i]
+                );
+            }
+            out += "  default: break;\n  }\n}\n\n";
         }
+        if let Some(vm) = vm {
+            if primary {
+                out += &vm.source();
+            } else if needs_vm {
+                out += &vm.declarations();
+            }
+        }
+        out
+    }
+
+    pub fn render(
+        &self,
+        vm: Option<super::dex_vmp::Cvm>,
+        ranges: Vec<Range<usize>>,
+    ) -> (String, Vec<String>) {
+        let mut main = String::new();
+        let mut units = Vec::new();
+        let callback = if ranges.len() > 1 { ",bridge" } else { "" };
         let mut direct_rng = self
             .key
             .as_ref()
             .map(|key| native::generator(key, b"Chrysalis expressions v6"));
         let mut classes = BTreeMap::<&str, Vec<String>>::new();
-        for (i, f) in self.funcs.iter().enumerate() {
-            let ty = ctype(&f.ret);
-            let receiver = if f.is_static { "jclass" } else { "jobject" };
-            out += &format!("static {ty} JNICALL native_{i}(JNIEnv *e, {receiver} self");
-            for (j, t) in f.params.iter().enumerate() {
-                out += &format!(", {} a{j}", ctype(t));
-            }
-            out += &format!(
-                ") {{\n  R r[{}]={{0}};\n  (void)self;\n",
-                f.registers.max(1)
-            );
-            let failure = if f.ret == "V" { "return;" } else { "return 0;" };
-            out += &format!("  if (!e || !*e) {failure}\n");
-            let mut dst = f.first;
-            if !f.is_static {
-                out += &format!("  r[{dst}]=ref(self);\n");
-                dst += 1;
-            }
-            for (j, t) in f.params.iter().enumerate() {
-                out += &format!("  r[{dst}]={};\n", box_value(t, &format!("a{j}")));
-                dst += width(t);
-            }
-            let monitors = f
-                .instructions
-                .iter()
-                .any(|ins| matches!(ins, DalvikInsn::Monitor { .. }));
-            if monitors {
-                out += "  ChryLocks locks={0};\n";
-            }
-            if let Some(vm_id) = f.vm_id {
-                let guard = if monitors { "&locks" } else { "NULL" };
-                let first = f.bridges.values().next().copied().unwrap_or_default();
-                let bounds = format!("{},{first},{}", f.registers, f.bridges.len());
-                if let Some(mask) = vm.as_ref().and_then(|v| v.method_masks.get(vm_id)) {
-                    let init = mask.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
-                    out += &format!(
-                        "  static const volatile uint8_t method_mask[32]={{{init}}};\n  R ret=cvm_exec(e,r,{vm_id},{guard},method_mask,{bounds});\n"
-                    );
+        for (index, range) in ranges.into_iter().enumerate() {
+            let mut out = self.unit_prelude(range.clone(), index == 0, vm.as_ref());
+            for i in range {
+                let f = &self.funcs[i];
+                let ty = ctype(&f.ret);
+                let declaration = f.declaration(i);
+                if index == 0 {
+                    out += "static ";
                 } else {
-                    out += &format!("  R ret=cvm_exec(e,r,{vm_id},{guard},cvm_mask,{bounds});\n");
+                    let _ = writeln!(main, "extern {declaration};");
                 }
-            } else {
-                out += &super::dex2c::translate(f, self.key.as_ref().zip(direct_rng.as_mut()));
-            }
-            if monitors {
-                out += "  chry_unlock_all(e,&locks);\n";
-            }
-            if f.ret == "V" {
-                out += "  (void)ret;\n  return;\n";
-            } else {
-                if kind(&f.ret) == "Object" && f.ret != "Ljava/lang/Object;" {
-                    out += &format!(
-                        "  if (ret.l && ((*e)->ExceptionCheck(e) || !chry_require(e,ret.l,{}))) return NULL;\n",
-                        class_name(&f.ret)
-                    );
+                out += &declaration;
+                out += &format!(" {{\n  R r[{}]={{0}};\n  (void)self;\n", f.registers.max(1));
+                let failure = if f.ret == "V" { "return;" } else { "return 0;" };
+                out += &format!("  if (!e || !*e) {failure}\n");
+                let mut dst = f.first;
+                if !f.is_static {
+                    out += &format!("  r[{dst}]=ref(self);\n");
+                    dst += 1;
                 }
-                out += &format!("  return ({ty})ret.{};\n", member(&f.ret));
+                for (j, t) in f.params.iter().enumerate() {
+                    out += &format!("  r[{dst}]={};\n", box_value(t, &format!("a{j}")));
+                    dst += width(t);
+                }
+                let monitors = f
+                    .instructions
+                    .iter()
+                    .any(|ins| matches!(ins, DalvikInsn::Monitor { .. }));
+                if monitors {
+                    out += "  ChryLocks locks={0};\n";
+                }
+                if let Some(vm_id) = f.vm_id {
+                    let guard = if monitors { "&locks" } else { "NULL" };
+                    let first = f.bridges.values().next().copied().unwrap_or_default();
+                    let bounds = format!("{},{first},{}{callback}", f.registers, f.bridges.len());
+                    if let Some(mask) = vm.as_ref().and_then(|v| v.method_masks.get(vm_id)) {
+                        let init = mask.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+                        out += &format!(
+                            "  static const volatile uint8_t method_mask[32]={{{init}}};\n  R ret=cvm_exec(e,r,{vm_id},{guard},method_mask,{bounds});\n"
+                        );
+                    } else {
+                        out +=
+                            &format!("  R ret=cvm_exec(e,r,{vm_id},{guard},cvm_mask,{bounds});\n");
+                    }
+                } else {
+                    out += &super::dex2c::translate(f, self.key.as_ref().zip(direct_rng.as_mut()));
+                }
+                if monitors {
+                    out += "  chry_unlock_all(e,&locks);\n";
+                }
+                if f.ret == "V" {
+                    out += "  (void)ret;\n  return;\n";
+                } else {
+                    if kind(&f.ret) == "Object" && f.ret != "Ljava/lang/Object;" {
+                        out += &format!(
+                            "  if (ret.l && ((*e)->ExceptionCheck(e) || !chry_require(e,ret.l,{}))) return NULL;\n",
+                            class_name(&f.ret)
+                        );
+                    }
+                    out += &format!("  return ({ty})ret.{};\n", member(&f.ret));
+                }
+                out += "}\n\n";
+                classes.entry(&f.class).or_default().push(format!(
+                    "      {{{},{},(void *)native_{i}}},\n",
+                    f.name, f.signature
+                ));
             }
-            out += "}\n\n";
-            classes.entry(&f.class).or_default().push(format!(
-                "      {{{},{},(void *)native_{i}}},\n",
-                f.name, f.signature
-            ));
+            if index == 0 {
+                main = out;
+            } else {
+                units.push(out);
+            }
         }
-        out += "JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {\n  void *env=NULL;\n  (void)reserved;\n  (void)bridge;\n  if (!vm || !*vm || !(*vm)->GetEnv || (*vm)->GetEnv(vm,&env,JNI_VERSION_1_6)!=JNI_OK || !env) return JNI_ERR;\n  JNIEnv *e=(JNIEnv *)env;\n  if (!*e) return JNI_ERR;\n";
-        out += "#ifdef CHRYSALIS_INTEGRITY\n  if (!chry_verify_integrity(e)) return JNI_ERR;\n#endif\n";
-        for (class, methods) in classes {
-            out += &format!(
-                "  {{\n    static const JNINativeMethod methods[]={{\n{}    }};\n    jclass k=(*e)->FindClass(e,{class});\n    if (!k) return JNI_ERR;\n    jint status=(*e)->RegisterNatives(e,k,methods,{});\n    (*e)->DeleteLocalRef(e,k);\n    if (status!=JNI_OK) return JNI_ERR;\n  }}\n",
-                methods.concat(),
-                methods.len()
-            );
-        }
-        out + "#ifdef CHRYSALIS_ASSETS\n  chry_publish_assets();\n#endif\n  return JNI_VERSION_1_6;\n}\n"
+        (registration(main, classes), units)
     }
+}
+
+fn registration(mut out: String, classes: BTreeMap<&str, Vec<String>>) -> String {
+    // Keep JNI_OnLoad constant in size even for thousands of classes.
+    let mut table = String::new();
+    for (i, (class, methods)) in classes.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "static const JNINativeMethod chry_methods_{i}[]={{\n{}}};",
+            methods.concat()
+        );
+        let _ = writeln!(table, "    {{{class},chry_methods_{i},{}}},", methods.len());
+    }
+    out += "JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {\n  void *env=NULL;\n  (void)reserved;\n  (void)bridge;\n  if (!vm || !*vm || !(*vm)->GetEnv || (*vm)->GetEnv(vm,&env,JNI_VERSION_1_6)!=JNI_OK || !env) return JNI_ERR;\n  JNIEnv *e=(JNIEnv *)env;\n  if (!*e) return JNI_ERR;\n";
+    out += "#ifdef CHRYSALIS_INTEGRITY\n  if (!chry_verify_integrity(e)) return JNI_ERR;\n#endif\n";
+    if !classes.is_empty() {
+        out += "  static const struct { const char *name; const JNINativeMethod *methods; jint count; } classes[]={\n";
+        out += &table;
+        out += "  };\n  for (size_t i=0; i<sizeof(classes)/sizeof(classes[0]); ++i) {\n    jclass k=(*e)->FindClass(e,classes[i].name);\n    if (!k) return JNI_ERR;\n    jint status=(*e)->RegisterNatives(e,k,classes[i].methods,classes[i].count);\n    (*e)->DeleteLocalRef(e,k);\n    if (status!=JNI_OK) return JNI_ERR;\n  }\n";
+    }
+    out + "#ifdef CHRYSALIS_ASSETS\n  chry_publish_assets();\n#endif\n  return JNI_VERSION_1_6;\n}\n"
 }

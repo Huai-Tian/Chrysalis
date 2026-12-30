@@ -477,7 +477,7 @@ pub fn apk() -> Vec<u8> {
                 .flat_map(u32::to_le_bytes)
                 .collect(),
         ),
-        ("lib/x86_64/libfixture.so", vec![4; 10]),
+        ("lib/arm64-v8a/libfixture.so", integrity::envelope(&[])),
         ("META-INF/OLD.SF", vec![1]),
         ("META-INF/services/demo", vec![2]),
     ] {
@@ -487,8 +487,30 @@ pub fn apk() -> Vec<u8> {
     zip::write(&files).unwrap()
 }
 
+// Keep seeded fixtures independent of the developer's persistent signer.
+pub fn source_build(
+    input: &[u8],
+    compiler: Box<dyn chrysalis::profiles::ProtectionProfile>,
+    filter: Option<&str>,
+) -> engine::Packed {
+    let id = chrysalis::apk::sign_v2::Identity::development().unwrap();
+    engine::pack_with_options(
+        input,
+        compiler,
+        engine::PackOptions {
+            filter,
+            identity: Some(&id),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
 pub fn cli(args: &[&str]) -> Output {
+    let local = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_chrysalis"))
+        .env("LOCALAPPDATA", local.path())
+        .env("XDG_DATA_HOME", local.path())
         .args(args)
         .output()
         .unwrap();
@@ -528,7 +550,7 @@ pub fn build(dir: &Path, profile: &str, extra: &[&str]) -> (Vec<u8>, serde_json:
     assert!(files.contains_key("META-INF/services/demo"));
     let arsc = &files["resources.arsc"];
     assert!(arsc.stored && arsc.offset.is_multiple_of(4));
-    assert_eq!(files["lib/x86_64/libfixture.so"].offset % 16384, 0);
+    assert_eq!(files["lib/arm64-v8a/libfixture.so"].offset % 16384, 0);
     (bytes, serde_json::from_slice(&report.stdout).unwrap())
 }
 

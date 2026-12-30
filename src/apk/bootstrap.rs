@@ -47,29 +47,53 @@ fn next(files: &Archive) -> Result<u32> {
     Ok(ids.len() as u32 + 1)
 }
 
-pub fn inject(files: &mut Archive, m: &Manifest, bundle: bool) -> Result<()> {
+pub fn inject(
+    files: &mut Archive,
+    m: &Manifest,
+    bundle: bool,
+    auto: bool,
+    pin: Option<[u8; 32]>,
+) -> Result<()> {
+    check(!bundle || pin.is_none(), "DEX signature pin is APK-only")?;
     check(
-        !m.metadata.contains_key(ORIGINAL_FACTORY) && !m.metadata.contains_key(ORIGINAL_APP),
+        !auto
+            || (!m.metadata.contains_key(ORIGINAL_FACTORY)
+                && !m.metadata.contains_key(ORIGINAL_APP)),
         "bootstrap metadata collision",
     )?;
     check(
-        m.factory.as_deref() != Some(FACTORY) && m.application.as_deref() != Some(APP),
+        m.factory.as_deref() != Some(FACTORY)
+            && m.application.as_deref() != Some(APP)
+            && !m.signature_provider,
         "bootstrap already installed",
     )?;
     for (name, entry) in files.iter() {
         if dex_number(name).is_some() {
             let dex = Dex::parse(&entry.data)?;
             check(
-                !dex.classes
-                    .iter()
-                    .any(|c| matches!(c.descriptor.as_str(), stub::FACTORY | stub::APP)),
+                !dex.classes.iter().any(|c| {
+                    matches!(
+                        c.descriptor.as_str(),
+                        stub::FACTORY | stub::APP | stub::PROVIDER
+                    )
+                }),
                 "bootstrap class collision",
             )?;
         }
     }
     let name = format!("classes{}.dex", next(files)?);
-    let original = m.factory.as_deref().map(|t| descriptor(m, t)).transpose()?;
-    let dex = stub::generate(original.as_deref(), m.application.is_none())?;
+    let original = m
+        .factory
+        .as_deref()
+        .filter(|_| auto)
+        .map(|t| descriptor(m, t))
+        .transpose()?;
+    let dex = stub::generate(
+        original.as_deref(),
+        auto && m.application.is_none(),
+        auto,
+        pin.as_ref(),
+    )?;
     let entry = files
         .get_mut(MANIFEST)
         .ok_or(Error::Invalid("missing manifest"))?;
@@ -77,39 +101,63 @@ pub fn inject(files: &mut Archive, m: &Manifest, bundle: bool) -> Result<()> {
     entry.data = if bundle {
         super::bundle::manifest::bootstrap(&entry.data, m, application, FACTORY)?
     } else {
-        axml::bootstrap(&entry.data, application, FACTORY)?
+        axml::bootstrap(
+            &entry.data,
+            auto.then_some((application, FACTORY)),
+            pin.is_some(),
+        )?
     };
     files.insert(name, Entry::new(dex));
     Ok(())
 }
 
-pub fn verify(files: &Archive, m: &Manifest, classes: usize) -> Result<bool> {
-    if m.factory.as_deref() != Some(FACTORY) {
+pub fn verify(
+    files: &Archive,
+    m: &Manifest,
+    classes: usize,
+    pin: Option<&[u8; 32]>,
+) -> Result<bool> {
+    let auto = m.factory.as_deref() == Some(FACTORY);
+    check(
+        m.signature_provider == pin.is_some(),
+        "orphaned DEX signature provider",
+    )?;
+    if pin.is_some() {
+        check(
+            files.contains_key(super::integrity::PATH),
+            "orphaned DEX signature pin",
+        )?;
+    }
+    if !auto {
         check(
             classes == 0 && m.application.as_deref() != Some(APP),
             "orphaned bootstrap",
         )?;
-        return Ok(false);
+        if pin.is_none() {
+            return Ok(false);
+        }
     }
     let default_app = m.application.as_deref() == Some(APP);
     check(
-        classes == 1 + usize::from(default_app),
+        classes == usize::from(auto) + usize::from(default_app),
         "missing or duplicate bootstrap classes",
     )?;
     check(
-        if default_app {
-            !m.metadata.contains_key(ORIGINAL_APP)
-        } else {
-            m.application.is_some() && m.application.as_ref() == m.metadata.get(ORIGINAL_APP)
-        },
+        !auto
+            || if default_app {
+                !m.metadata.contains_key(ORIGINAL_APP)
+            } else {
+                m.application.is_some() && m.application.as_ref() == m.metadata.get(ORIGINAL_APP)
+            },
         "original application mismatch",
     )?;
     let original = m
         .metadata
         .get(ORIGINAL_FACTORY)
+        .filter(|_| auto)
         .map(|t| descriptor(m, t))
         .transpose()?;
-    let expected = stub::generate(original.as_deref(), default_app)?;
+    let expected = stub::generate(original.as_deref(), default_app, auto, pin)?;
     let name = format!("classes{}.dex", next(files)? - 1);
     check(
         files.get(&name).is_some_and(|e| e.data == expected),
@@ -126,5 +174,5 @@ pub fn verify(files: &Archive, m: &Manifest, classes: usize) -> Result<bool> {
         }
     }
     check(found, "bootstrap library missing")?;
-    Ok(true)
+    Ok(auto)
 }

@@ -78,7 +78,12 @@ fn run(cmd: &mut Command, abi: &str, stage: &str) -> Result<()> {
 }
 
 impl Build<'_> {
-    pub(crate) fn compile(&self, source: &str, coverage: &Coverage) -> Result<Vec<Vec<u8>>> {
+    pub(crate) fn compile(
+        &self,
+        source: &str,
+        units: &[String],
+        coverage: &Coverage,
+    ) -> Result<Vec<Vec<u8>>> {
         check(!self.abis.is_empty(), "--ndk requires at least one --abi")?;
         let mut seen = BTreeSet::new();
         for target in self.abis {
@@ -100,7 +105,17 @@ impl Build<'_> {
         let (cmake, ninja) = tools(&root);
         let workspace = tempfile::Builder::new().prefix("chrysalis-").tempdir()?;
         let src = workspace.path().join("src");
-        emit_sources(&src, source, coverage)?;
+        emit_sources(&src, source, units, coverage)?;
+        let workers = env::var("CMAKE_BUILD_PARALLEL_LEVEL")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(8)
+            })
+            .min(units.len() + 1);
         let mut images = Vec::with_capacity(self.abis.len());
         for target in self.abis {
             let build = workspace.path().join(target);
@@ -130,6 +145,8 @@ impl Build<'_> {
                 Command::new(&cmake)
                     .arg("--build")
                     .arg(&build)
+                    .arg("--parallel")
+                    .arg(workers.to_string())
                     .args(["--target", "chrysalis_native"]),
                 target,
                 "CMake build",

@@ -147,6 +147,102 @@ fn protect(input: &[u8], keep: &[String]) -> chrysalis::Result<engine::Packed> {
 }
 
 #[test]
+fn seeded_native_apks_reproduce_resource_maps_assets_and_signatures_without_an_sdk() {
+    use chrysalis::{apk::sign_v2::Scheme, profiles::NativeOptions};
+    let signer = Identity::development().unwrap();
+    let mut files = fixture(1, true, false);
+    const ASSET: &str = "assets/offline/page";
+    files.insert(ASSET.into(), Entry::new(b"same bytes".to_vec()));
+    files.insert(
+        "assets/offline/other".into(),
+        Entry::new(b"same bytes".to_vec()),
+    );
+    let input = zip::write(&files).unwrap();
+    let patterns = ["offline/".into()];
+    let build = |profile, seed, input: &[u8]| {
+        let mut opts = NativeOptions {
+            split_units: Some(3),
+            encrypt_strings: true,
+            obfuscate_native: true,
+            verify_integrity: true,
+            ..Default::default()
+        };
+        if profile == Profile::Hybrid {
+            opts.dex2c_filters.push("demo.".into());
+            opts.vmp_filters.push("demo.Calc->text".into());
+        }
+        let pack = |so: Vec<&[u8]>| {
+            engine::pack_with_options(
+                input,
+                profiles::create_with_options(profile, seed, None, opts.clone()).unwrap(),
+                PackOptions {
+                    auto_load_lib: !so.is_empty(),
+                    so,
+                    identity: Some(&signer),
+                    sign_scheme: Some(Scheme::V2V3),
+                    encrypt_assets: &patterns,
+                    obfuscate_resources: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let first = pack(vec![]);
+        let raw: Vec<u8> = first
+            .source
+            .as_ref()
+            .unwrap()
+            .split_once("chry_anchor[320]={")
+            .unwrap()
+            .1
+            .split_once("};")
+            .unwrap()
+            .0
+            .split(',')
+            .map(|n| n.parse().unwrap())
+            .collect();
+        let arm = common::integrity::envelope(&raw);
+        let mut x86 = arm.clone();
+        x86[18] = 62;
+        pack(vec![&arm, &x86])
+    };
+    for profile in [Profile::Dex2c, Profile::DexVmp, Profile::Hybrid] {
+        let a = build(profile, Some(91), &input);
+        let b = build(profile, Some(91), &input);
+        assert_eq!(a.source, b.source);
+        assert_eq!(a.units, b.units);
+        assert_eq!(a.resource_mapping, b.resource_mapping);
+        assert!(
+            a.resource_mapping
+                .as_ref()
+                .unwrap()
+                .contains("-> r/b.9.png")
+        );
+        assert!(a.apk == b.apk, "seeded {profile:?} changed");
+        let info = engine::verify(&a.apk, None).unwrap();
+        assert_eq!(info.verified_abis, ["arm64-v8a", "x86_64"]);
+        assert_eq!(info.verified_assets, 2);
+        let fa = zip::read(&a.apk).unwrap();
+        let nonce = &fa[ASSET].data[8..20];
+        assert_ne!(nonce, &fa["assets/offline/other"].data[8..20]);
+        let other = build(profile, Some(92), &input);
+        assert_ne!(a.source, other.source);
+        assert_ne!(nonce, &zip::read(&other.apk).unwrap()[ASSET].data[8..20]);
+        if profile == Profile::Hybrid {
+            files.get_mut(ASSET).unwrap().data[0] ^= 1;
+            let changed = build(profile, Some(91), &zip::write(&files).unwrap());
+            assert_ne!(nonce, &zip::read(&changed.apk).unwrap()[ASSET].data[8..20]);
+            let random = || {
+                zip::read(&build(profile, None, &input).apk).unwrap()[ASSET]
+                    .data
+                    .clone()
+            };
+            assert_ne!(random(), random());
+        }
+    }
+}
+
+#[test]
 fn resource_ids_survive_all_three_index_encodings_and_both_string_formats() {
     for (flags, compact, utf8) in [
         (0, false, true),

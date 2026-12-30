@@ -69,6 +69,65 @@ fn template(input: &[u8], profile: Profile) -> Vec<u8> {
 }
 
 #[test]
+fn abi_contract_includes_base_and_feature_splits_but_not_bundle_metadata() {
+    let arm = envelope(&[]);
+    let mut x86 = arm.clone();
+    x86[18] = 62;
+    let mut conflict = files(true);
+    conflict.insert(
+        "feature/lib/arm64-v8a/libchrysalis_native.so".into(),
+        Entry::new(arm.clone()),
+    );
+    let error = pack(
+        &zip::write(&conflict).unwrap(),
+        Profile::Dex2c,
+        vec![&arm],
+        false,
+        false,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("existing native library"));
+    for module in ["base", "feature"] {
+        let mut files = zip::read(&input(true)).unwrap();
+        files.insert(
+            format!("{module}/lib/x86_64/libapp.so"),
+            Entry::new(x86.clone()),
+        );
+        files.insert(
+            "BUNDLE-METADATA/lib/other/libmeta.so".into(),
+            Entry::new(vec![]),
+        );
+        let input = zip::write(&files).unwrap();
+        let result = pack(&input, Profile::DexVmp, vec![&arm], false, false);
+        let error = result.err().unwrap().to_string();
+        assert!(
+            error.contains("x86_64") && error.contains("--allow-missing-abi"),
+            "{error}"
+        );
+        let covered = pack(&input, Profile::DexVmp, vec![&arm, &x86], false, false).unwrap();
+        assert!(covered.coverage.native_warnings.is_empty());
+        let limited = engine::pack_with_options(
+            &input,
+            profiles::create(Profile::Dex2c, None, None).unwrap(),
+            PackOptions {
+                so: vec![&arm],
+                allow_missing_abi: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            limited
+                .coverage
+                .native_warnings
+                .iter()
+                .any(|s| s.contains("x86_64"))
+        );
+    }
+}
+
+#[test]
 fn native_profiles_preserve_other_modules_and_protobuf() {
     let original = input(true);
     let before = zip::read(&original).unwrap();
@@ -117,6 +176,7 @@ fn native_profiles_preserve_other_modules_and_protobuf() {
         assert_eq!(&b[ARM].data[120..], &b[X86].data[120..]);
         assert!(sign_v2::verify(&output.apk).is_err());
         let info = engine::verify(&output.apk, None).unwrap();
+        assert!(!info.dex_signature_check && info.dex_certificate_sha256.is_none());
         assert!(
             info.aligned
                 && info.bundle_digest_verified
@@ -153,6 +213,7 @@ fn bootstrap_adds_one_base_dex_and_preserves_component_delegation() {
         assert_eq!(info.dex.len(), 3);
         assert_eq!(info.dex[2].file, "base/dex/classes3.dex");
         assert!(info.auto_load_lib);
+        assert!(!info.dex_signature_check && !out.coverage.dex_signature_check);
         let m = info.manifest;
         assert_eq!(
             m.factory.as_deref(),
@@ -188,7 +249,11 @@ fn content_checks_are_distinct_from_apk_signatures() {
     };
     let packed = run();
     let mut b = zip::read(&packed).unwrap();
-    assert_ne!(b[ASSET].data, zip::read(&run()).unwrap()[ASSET].data);
+    assert_eq!(
+        packed,
+        run(),
+        "seeded encrypted bundles must match byte-for-byte"
+    );
     for (path, offset, reason) in [
         (ASSET, 25, "authentication failed"),
         (X86, 120 + 48, "inconsistent bundle asset keys"),
